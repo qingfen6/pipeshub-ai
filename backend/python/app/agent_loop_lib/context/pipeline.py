@@ -1,3 +1,4 @@
+# Modified by the WeftMem project (2026-11): added the memory_recall layer.
 """The PRE_MODEL context-shaping pipeline: one ordered definition.
 
 Every caller (``PipesHubAgentFactory`` for chat, ``ControlPlane`` for the
@@ -17,6 +18,8 @@ Order, least lossy first:
     L7  auto_compact           LLM summary, one instance per tail ratio
     L5  sliding_window         evict what the layers above could not shrink
     L8  synthesis_guard        last-resort clearing and truncation
+        memory_recall          recalled long-term memory, before the request,
+                               in the room the layers above left
     L9  context_invariants     pairing, current request, model window
 
 Every layer protects what ``context/protection.py`` protects, with the
@@ -51,6 +54,9 @@ from app.agent_loop_lib.hooks.middleware.builtin.deterministic_compact import (
 from app.agent_loop_lib.hooks.middleware.builtin.loop_compaction import (
     shape_loop_compaction,
 )
+from app.agent_loop_lib.hooks.middleware.builtin.memory_recall import (
+    shape_memory_recall,
+)
 from app.agent_loop_lib.hooks.middleware.builtin.offload import shape_offload
 from app.agent_loop_lib.hooks.middleware.builtin.sliding_window import (
     shape_sliding_window,
@@ -74,6 +80,7 @@ if TYPE_CHECKING:
 OPTIONAL_LAYERS = frozenset({
     "budget_reduction", "artifact_compaction", "tool_result_clearing", "loop_compaction",
     "deterministic_compact", "auto_compact", "sliding_window", "synthesis_guard",
+    "memory_recall",
 })
 
 
@@ -175,6 +182,8 @@ def build_context_pipeline(profile: ContextProfile) -> list[Middleware[ModelCall
         layers.append(shape_synthesis_guard(
             keep_last_n_tool_results=profile.synthesis_guard_keep_last_n, protected_tools=protected,
         ))
+    if "memory_recall" in on:
+        layers.append(shape_memory_recall())
     layers.append(shape_context_invariants())
     return layers
 

@@ -1,3 +1,5 @@
+# Modified by the WeftMem project (2026-11): expected order includes the
+# memory_recall layer.
 """The production PRE_MODEL chain (`PipesHubAgentFactory._build_hooks`) on the
 layouts real chats produce, call after call.
 
@@ -141,6 +143,7 @@ def test_pipeline_order_runs_least_lossy_first() -> None:
         "shape_auto_compact",
         "shape_sliding_window",
         "shape_synthesis_guard",
+        "shape_memory_recall",
         "shape_context_invariants",
     ]
 
