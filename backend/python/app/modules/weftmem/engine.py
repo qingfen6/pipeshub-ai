@@ -219,6 +219,7 @@ class WeftMemEngine:
             score=entry.score,
             ranks=MappingProxyType(dict(entry.ranks)),
             occurred_at=fact.valid_from,
+            speaker=fact.speaker,
             status=fact.status,
             source_turn_ids=fact.source_turn_ids,
             history=history,
@@ -233,6 +234,7 @@ class WeftMemEngine:
             score=entry.score,
             ranks=MappingProxyType(dict(entry.ranks)),
             occurred_at=turn.occurred_at,
+            speaker=turn.speaker,
             source_turn_ids=(turn.turn_id,),
             tokens=self._count_tokens(turn.text),
         )

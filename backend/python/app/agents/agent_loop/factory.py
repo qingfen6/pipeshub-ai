@@ -1,3 +1,5 @@
+# Modified by the WeftMem project (2026-11): WeftMem recall and write hooks
+# behind PIPESHUB_ENABLE_WEFTMEM.
 """`PipesHubAgentFactory`: Phase 7 — assembles an agent-loop `Agent` +
 `AgentRuntime` from PipesHub's per-request `AgentContext`, wiring together
 every adapter-layer piece built in Phases 2-6:
@@ -203,6 +205,7 @@ from app.agents.agent_loop.tool_approvals import (
 from app.agents.agent_loop.tool_loader import PipesHubToolLoader
 from app.agents.agent_loop.tool_summarizer import PipesHubToolSummarizer
 from app.agents.agent_loop.usage_transport import with_usage_reporting
+from app.agents.agent_loop.weftmem_wiring import register_weftmem_hooks, weftmem_enabled
 from app.agents.mcp.service import is_mcp_enabled
 from app.services.featureflag.platform_settings import (
     is_named_entity_extraction_enabled,
@@ -1177,6 +1180,8 @@ class PipesHubAgentFactory:
         hooks.on(HookEvent.PRE_AGENT).use(resume_parked_call(context))
         hooks.on(HookEvent.PRE_AGENT).use(selected_nodes_prompt(context))
         hooks.on(HookEvent.PRE_AGENT).use(period_summary_hint(context))
+        if weftmem_enabled():
+            register_weftmem_hooks(hooks, context)
         hooks.on(HookEvent.PRE_TURN).use(attachment_rehydration(context))
         hooks.on(HookEvent.PRE_TURN).use(artifact_context_reminder(context))
         hooks.on(HookEvent.PRE_TURN).use(seed_visible_tools_from_history(context))

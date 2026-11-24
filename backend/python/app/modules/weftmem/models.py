@@ -230,6 +230,9 @@ class RecallHit(BaseModel):
     # 1-based rank per channel that returned the item; absent = not found by it.
     ranks: Mapping[Channel, int] = Field(default_factory=lambda: MappingProxyType({}))
     occurred_at: datetime | None = None
+    # Who said it, so a rendered note can tell the user's words from the
+    # assistant's; the same text means different things from each.
+    speaker: str | None = None
     status: FactStatus | None = None
     source_turn_ids: tuple[str, ...] = ()
     # Older versions of a fact, oldest first, when the query asked for them.
