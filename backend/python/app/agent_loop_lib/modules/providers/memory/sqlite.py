@@ -25,20 +25,70 @@ memory recall benefits from real relevance scoring `InMemoryProvider`'s
 substring match can't provide.
 """
 
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
+# Han, kana and Hangul. The default FTS5 tokenizer has no word boundaries to
+# split these scripts on, so a whole run of them would become one token and
+# only an exact full-run query could match it.
+_CJK_CHARS = (
+    "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+    "\U00020000-\U0002fa1f"
+)
+_CJK_RUN_RE = re.compile(f"[{_CJK_CHARS}]+")
+_WORD_RE = re.compile(f"[{_CJK_CHARS}]+|[^\\W{_CJK_CHARS}]+")
+
+# Stored in `PRAGMA user_version`; marks that `memories_fts` holds CJK runs
+# expanded by `_index_text`. Older databases index each run as one token.
+_FTS_SCHEMA_VERSION = 1
+
+
+def _bigrams(run: str) -> list[str]:
+    return [run[i : i + 2] for i in range(len(run) - 1)]
+
+
+def _index_text(content: str) -> str:
+    """Text fed to the FTS index: each CJK run is replaced by its characters
+    and overlapping character pairs, so queries can match inside the run.
+    Text without CJK characters is returned unchanged."""
+
+    def expand(m: re.Match[str]) -> str:
+        run = m.group()
+        # Unigrams too, so a single-character query still hits.
+        return f" {' '.join([*run, *_bigrams(run)])} "
+
+    return _CJK_RUN_RE.sub(expand, content)
 
 
 def _fts_query(raw: str) -> str | None:
     """Turn arbitrary user text into a safe FTS5 MATCH expression: each
-    word becomes a quoted phrase (sidesteps FTS5 operator syntax like `-`,
+    term becomes a quoted phrase (sidesteps FTS5 operator syntax like `-`,
     `:`, unbalanced quotes) OR'd together, so a query matches any row
-    containing at least one of the query's words. Returns None for a query
-    with no word characters (nothing to search for)."""
-    words = _WORD_RE.findall(raw)
-    if not words:
+    containing at least one of the query's terms. A CJK run contributes its
+    character pairs (a lone character if the run has length 1), mirroring
+    `_index_text`. Returns None for a query with no word characters (nothing
+    to search for)."""
+    terms: list[str] = []
+    for word in _WORD_RE.findall(raw):
+        if _CJK_RUN_RE.match(word):
+            terms.extend(_bigrams(word) or [word])
+        else:
+            terms.append(word)
+    if not terms:
         return None
-    escaped = [w.replace('"', '""') for w in words]
-    return " OR ".join(f'"{w}"' for w in escaped)
+    unique = dict.fromkeys(terms)
+    return " OR ".join('"' + t.replace('"', '""') + '"' for t in unique)
+
+
+def _rebuild_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM memories_fts")
+    conn.executemany(
+        "INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
+        [
+            (mid, _index_text(content))
+            for mid, content in conn.execute("SELECT id, content FROM memories")
+        ],
+    )
+    conn.commit()
+    # Set only after the rebuild commits so an interrupted upgrade reruns.
+    conn.execute(f"PRAGMA user_version = {_FTS_SCHEMA_VERSION}")
 
 
 class SQLiteMemoryProvider(MemoryProvider):
@@ -78,6 +128,9 @@ class SQLiteMemoryProvider(MemoryProvider):
                     "USING fts5(memory_id UNINDEXED, content)"
                 )
                 self._conn.commit()
+                version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if version < _FTS_SCHEMA_VERSION:
+                    _rebuild_fts(self._conn)
             await asyncio.to_thread(_init)
             self._ready = True
         return self._conn
@@ -109,7 +162,7 @@ class SQLiteMemoryProvider(MemoryProvider):
                 )
                 conn.execute(
                     "INSERT INTO memories_fts (memory_id, content) VALUES (?, ?)",
-                    (memory_id, content),
+                    (memory_id, _index_text(content)),
                 )
                 conn.commit()
 
