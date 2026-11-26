@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from app.agent_loop_lib.hooks.events import HookEvent
 from app.agent_loop_lib.hooks.middleware.builtin.memory_recall import MEMORY_NOTE
@@ -34,23 +35,60 @@ from app.utils.env_utils import env_bool
 from app.utils.streaming import parse_confidence_from_answer
 
 if TYPE_CHECKING:
+    from logging import Logger
+
     from app.agent_loop_lib.core.scope import RunScope
     from app.agent_loop_lib.hooks.middleware.context import AgentLifecycleContext
     from app.agent_loop_lib.hooks.middleware.pipeline import Middleware, Next
     from app.agent_loop_lib.hooks.registry import HookRegistry
     from app.agents.agent_loop.context import AgentContext
+    from app.config.configuration_service import ConfigurationService
+    from app.modules.weftmem.adapters.qdrant_index import Embedder
     from app.modules.weftmem.models import RecallResult
+    from app.modules.weftmem.ports import MemoryStore, SearchIndex
+    from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
+    from app.services.vector_db.interface.vector_db import IVectorDBService
 
 logger = logging.getLogger(__name__)
 
 WEFTMEM_ENV_VAR = "PIPESHUB_ENABLE_WEFTMEM"
+STORE_ENV_VAR = "PIPESHUB_WEFTMEM_STORE"
+INDEX_ENV_VAR = "PIPESHUB_WEFTMEM_INDEX"
+
+_STORE_KINDS = ("memory", "neo4j")
+_INDEX_KINDS = ("lexical", "qdrant")
+DENSE_COLLECTION = "weftmem_memory"
 
 #: Most of the window stays for documents and tools; memory is context, not
 #: the answer source. Tuned by the M1 evaluations, not by guesswork later.
 MEMORY_NOTE_MAX_TOKENS = 1_500
-#: Recall sits before the first model call, so it bounds time-to-first-token.
-RECALL_TIMEOUT_S = 3.0
-WRITE_TIMEOUT_S = 3.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """A timeout in seconds, overridable per deployment. An unparsable value
+    keeps the default: a typo must not remove the bound entirely."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+#: Recall runs before the answer, so it must not delay the turn.
+RECALL_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_RECALL_TIMEOUT_S", 3.0)
+#: The write runs after the answer is produced, and the first one also loads
+#: the embedding model and creates the collections, so 3 s (the M0 in-process
+#: default) is not enough against real stores.
+WRITE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_WRITE_TIMEOUT_S", 20.0)
+
+#: A first recall must not wait on a hanging provider forever: the build runs
+#: inside the turn, before the recall timeout starts. One bounded attempt per
+#: process is the price of a misconfigured Neo4j/Qdrant; after that the
+#: fallback is cached and chat is unaffected.
+ENGINE_BUILD_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_ENGINE_TIMEOUT_S", 30.0)
 
 NOTE_HEADER = (
     "Memory from earlier conversations with this user. It is background "
@@ -64,9 +102,52 @@ _TURN_NAMESPACE = uuid.UUID("9b1c2f4e-5a7d-4c3b-8e21-6f0a9d3c7b15")
 
 _engine: WeftMemEngine | None = None
 
+# Process-level cache for engine_for, keyed by (store, index). A failed
+# real build caches the memory/lexical fallback under that same key, so
+# the broken combination is never retried (and never re-warns) within
+# this process; a restart is what picks up a fixed Qdrant/Neo4j.
+_engines: dict[tuple[str, str], WeftMemEngine] = {}
+_warned_switch: set[str] = set()
+_warned_fallback: set[tuple[str, str]] = set()
+_build_lock = asyncio.Lock()
+
 
 def weftmem_enabled() -> bool:
     return env_bool(WEFTMEM_ENV_VAR, default=False)
+
+
+def _switch(var: str, raw: str | None, allowed: tuple[str, ...]) -> str:
+    """Resolve one backend switch. An unknown value is a misconfiguration,
+    not a reason to refuse chat, so it falls back to the in-process default
+    and says so exactly once per distinct bad value."""
+    chosen = (raw if raw is not None else os.environ.get(var) or "").strip()
+    if not chosen:
+        return allowed[0]
+    normalized = chosen.lower()
+    if normalized in allowed:
+        return normalized
+    if chosen not in _warned_switch:
+        _warned_switch.add(chosen)
+        logger.warning(
+            "weftmem: %s=%r is not one of %s; using %s",
+            var,
+            chosen,
+            " or ".join(allowed),
+            allowed[0],
+        )
+    return allowed[0]
+
+
+def store_kind(raw: str | None = None) -> str:
+    """``memory`` (default, in-process) or ``neo4j``. Reads
+    ``PIPESHUB_WEFTMEM_STORE`` when ``raw`` is omitted."""
+    return _switch(STORE_ENV_VAR, raw, _STORE_KINDS)
+
+
+def index_kind(raw: str | None = None) -> str:
+    """``lexical`` (default, in-process) or ``qdrant``. Reads
+    ``PIPESHUB_WEFTMEM_INDEX`` when ``raw`` is omitted."""
+    return _switch(INDEX_ENV_VAR, raw, _INDEX_KINDS)
 
 
 def default_engine() -> WeftMemEngine:
@@ -80,12 +161,165 @@ def default_engine() -> WeftMemEngine:
     return _engine
 
 
+async def engine_for(context: AgentContext) -> WeftMemEngine:
+    """The process-wide engine for the configured backends.
+
+    Cached per ``(store, index)`` so a request never opens another provider.
+    The default combination is exactly ``default_engine``: no provider, no
+    connection. A real backend that cannot be built costs the memory, never
+    the chat: the failure is logged once and the in-memory engine serves
+    that combination for the rest of the process.
+    """
+    key = (store_kind(), index_kind())
+    cached = _engines.get(key)
+    if cached is not None:
+        return cached
+    if key == ("memory", "lexical"):
+        engine = default_engine()
+        _engines[key] = engine
+        return engine
+    async with _build_lock:
+        cached = _engines.get(key)
+        if cached is not None:
+            return cached
+        try:
+            engine = await asyncio.wait_for(
+                _build_engine(context, key), ENGINE_BUILD_TIMEOUT_S
+            )
+        except Exception as exc:
+            engine = default_engine()
+            if key not in _warned_fallback:
+                _warned_fallback.add(key)
+                logger.warning(
+                    "weftmem: %s store / %s index unavailable, using "
+                    "in-memory memory and lexical search: %r",
+                    key[0],
+                    key[1],
+                    exc,
+                )
+        _engines[key] = engine
+    return engine
+
+
+async def _build_engine(
+    context: AgentContext, key: tuple[str, str]
+) -> WeftMemEngine:
+    """Assemble the real backends. Raises on any failure so the caller can
+    fall back; never called for the memory/lexical combination."""
+    store_name, index_name = key
+    # AgentContext leaves this untyped because the context crosses a boundary
+    # that cannot name the service; the factories require the real type.
+    config_service = cast("ConfigurationService | None", context.config_service)
+    logger_ = cast("Logger | None", context.logger)
+    if config_service is None or logger_ is None:
+        raise RuntimeError("AgentContext has no config_service or logger")
+
+    store: MemoryStore
+    if store_name == "neo4j":
+        from app.modules.weftmem.adapters.neo4j_store import Neo4jMemoryStore
+        from app.services.graph_db.graph_db_provider_factory import (
+            create_graph_db_provider,
+        )
+
+        graph: IGraphDBProvider = await create_graph_db_provider(
+            logger_, config_service
+        )
+        store = Neo4jMemoryStore(graph)
+    else:
+        store = InMemoryMemoryStore()
+
+    channels: dict[Channel, SearchIndex] = {Channel.LEXICAL: InMemoryLexicalIndex()}
+    if index_name == "qdrant":
+        from app.modules.weftmem.adapters.qdrant_index import QdrantSearchIndex
+        from app.services.vector_db.vector_db_provider_factory import (
+            VectorDBProviderFactory,
+        )
+
+        vector_db: IVectorDBService = await VectorDBProviderFactory.create_provider(
+            logger=logger_, config_service=config_service
+        )
+        channels[Channel.DENSE] = QdrantSearchIndex(
+            vector_db, await _build_embedder(config_service), DENSE_COLLECTION
+        )
+    return WeftMemEngine(store, channels)
+
+
+def _embedding_configs(ai_models: object) -> list[object] | None:
+    if not isinstance(ai_models, dict):
+        return None
+    raw: object = cast("dict[object, object]", ai_models).get("embedding")
+    if not isinstance(raw, list) or not raw:
+        return None
+    return list(cast("list[object]", raw))
+
+
+def _as_object_dict(item: object) -> dict[object, object] | None:
+    """``isinstance(..., dict)`` narrows to ``dict[Unknown, Unknown]`` here,
+    because config JSON is untyped. The cast is the boundary that stops that
+    unknown from spreading into the embedder wiring."""
+    if not isinstance(item, dict):
+        return None
+    return cast(
+        "dict[object, object]",
+        item,  # pyright: ignore[reportUnknownArgumentType]
+    )
+
+
+def _default_embedding_config(configs: list[object]) -> dict[str, object]:
+    """The config marked default, else the first, matching retrieval."""
+    selected: object = configs[0]
+    for item in configs:
+        values = _as_object_dict(item)
+        if values is not None and values.get("isDefault") is True:
+            selected = item
+            break
+    chosen = _as_object_dict(selected)
+    if chosen is None:
+        raise TypeError("embedding config must be an object")
+    return {str(key): chosen[key] for key in chosen}
+
+
+async def _read_ai_models(config_service: ConfigurationService) -> object:
+    """Read the blob as ``object``. ``get_config``'s return mixes unknown dicts
+    in, and nothing downstream may see that."""
+    from app.config.constants.service import config_node_constants
+
+    return cast(
+        "object",
+        await config_service.get_config(  # pyright: ignore[reportUnknownMemberType]
+            config_node_constants.AI_MODELS.value, use_cache=False
+        ),
+    )
+
+
+async def _build_embedder(config_service: ConfigurationService) -> Embedder:
+    """Same selection as retrieval's ``get_embedding_model_instance``: the
+    configured default embedding, or the host default when none is set."""
+    from app.utils.aimodels import get_default_embedding_model, get_embedding_model
+
+    configured = await _read_ai_models(config_service)
+    configs = _embedding_configs(configured)
+    if configs is None:
+        built = await asyncio.to_thread(get_default_embedding_model)
+        return cast("Embedder", built)
+
+    chosen = _default_embedding_config(configs)
+    provider = chosen.get("provider")
+    if not isinstance(provider, str):
+        raise TypeError("embedding config has no provider")
+    built = await asyncio.to_thread(
+        get_embedding_model, provider, cast("dict[str, Any]", chosen)
+    )
+    return cast("Embedder", built)
+
+
 def register_weftmem_hooks(
     hooks: HookRegistry, context: AgentContext, engine: WeftMemEngine | None = None
 ) -> None:
-    engine = engine or default_engine()
     # HookRegistry.on returns an unparameterized Pipeline upstream, so its
     # element type is unknown to the checker; the middlewares are typed.
+    # The engine is resolved inside the middleware: this function is called
+    # from the synchronous hook build, and opening a provider is async.
     hooks.on(HookEvent.PRE_AGENT).use(weftmem_recall(context, engine))  # pyright: ignore[reportUnknownMemberType, reportUnusedCallResult]
     hooks.on(HookEvent.POST_AGENT).use(weftmem_write(context, engine))  # pyright: ignore[reportUnknownMemberType, reportUnusedCallResult]
 
@@ -114,7 +348,7 @@ def _root_run(scope: RunScope | None) -> RunScope | None:
 
 
 def weftmem_recall(
-    context: AgentContext, engine: WeftMemEngine
+    context: AgentContext, engine: WeftMemEngine | None = None
 ) -> Middleware[AgentLifecycleContext]:
     """PRE_AGENT middleware: recall for this question, once per run."""
 
@@ -124,8 +358,11 @@ def weftmem_recall(
         query = context.query.strip()
         if run is not None and scope is not None and query:
             try:
+                # Resolved lazily: building a real backend is async, and the
+                # hook registration that installs this middleware is not.
+                resolved = engine or await engine_for(context)
                 result = await asyncio.wait_for(
-                    engine.recall(
+                    resolved.recall(
                         RecallQuery(
                             query=query,
                             scope=scope,
@@ -180,7 +417,7 @@ def _turns(context: AgentContext, scope: Scope, answer: str) -> list[Turn]:
 
 
 def weftmem_write(
-    context: AgentContext, engine: WeftMemEngine
+    context: AgentContext, engine: WeftMemEngine | None = None
 ) -> Middleware[AgentLifecycleContext]:
     """POST_AGENT middleware: store the exchange of a successful run."""
 
@@ -197,7 +434,10 @@ def weftmem_write(
         if not turns:
             return
         try:
-            _ = await asyncio.wait_for(engine.write_turns(turns), WRITE_TIMEOUT_S)
+            resolved = engine or await engine_for(context)
+            _ = await asyncio.wait_for(
+                resolved.write_turns(turns), WRITE_TIMEOUT_S
+            )
         except Exception as exc:  # fail open, see the module docstring
             logger.warning(
                 "weftmem write skipped (run=%s): %r", run.identity.run_id, exc
@@ -210,8 +450,11 @@ __all__ = [
     "MEMORY_NOTE_MAX_TOKENS",
     "WEFTMEM_ENV_VAR",
     "default_engine",
+    "engine_for",
+    "index_kind",
     "register_weftmem_hooks",
     "render_note",
+    "store_kind",
     "weftmem_enabled",
     "weftmem_recall",
     "weftmem_write",
