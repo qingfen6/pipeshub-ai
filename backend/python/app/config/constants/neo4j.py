@@ -1,3 +1,5 @@
+# Modified by the WeftMem project (2026-11): WeftMem turn and fact
+# collections registered, so their labels keep the uniqueness constraint.
 """
 Neo4j Constants and Schema Mappings
 
@@ -87,6 +89,11 @@ class Neo4jLabel(Enum):
 
     # Artifacts
     ARTIFACTS = "Artifact"
+
+    # WeftMem system of record. String names, not CollectionNames: the core
+    # must not depend on the host's collection enum.
+    WEFTMEM_TURNS = "WeftmemTurn"
+    WEFTMEM_FACTS = "WeftmemFact"
 
 
 class Neo4jRelationshipType(Enum):
@@ -190,6 +197,11 @@ COLLECTION_TO_LABEL: dict[str, str] = {
     CollectionNames.AGENT_SKILLS.value: Neo4jLabel.AGENT_SKILLS.value,
     CollectionNames.AGENT_SKILL_VERSIONS.value: Neo4jLabel.AGENT_SKILL_VERSIONS.value,
     CollectionNames.AGENT_SKILL_CANDIDATES.value: Neo4jLabel.AGENT_SKILL_CANDIDATES.value,
+
+    # WeftMem. Unregistered, collection_to_label falls back to capitalize() and
+    # the id-uniqueness constraint is never created for the collection.
+    "weftmem_turns": Neo4jLabel.WEFTMEM_TURNS.value,
+    "weftmem_facts": Neo4jLabel.WEFTMEM_FACTS.value,
 }
 
 # Mapping from ArangoDB edge collections to Neo4j relationship types

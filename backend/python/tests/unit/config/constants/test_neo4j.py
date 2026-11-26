@@ -1,3 +1,6 @@
+# Modified by the WeftMem project (2026-11): WeftMem labels and their
+# COLLECTION_TO_LABEL entries are asserted here too, so the registration cannot
+# be dropped without a test noticing.
 """
 Comprehensive tests for app.config.constants.neo4j
 
@@ -103,8 +106,12 @@ class TestNeo4jLabel:
         assert Neo4jLabel.AGENT_SKILL_VERSIONS.value == "AgentSkillVersions"
         assert Neo4jLabel.AGENT_SKILL_CANDIDATES.value == "AgentSkillCandidates"
 
+    def test_weftmem_labels(self) -> None:
+        assert Neo4jLabel.WEFTMEM_TURNS.value == "WeftmemTurn"
+        assert Neo4jLabel.WEFTMEM_FACTS.value == "WeftmemFact"
+
     def test_total_member_count(self) -> None:
-        assert len(Neo4jLabel) == 51
+        assert len(Neo4jLabel) == 53
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +210,8 @@ class TestCollectionToLabelMapping:
             (CollectionNames.AGENT_SKILLS.value, Neo4jLabel.AGENT_SKILLS.value),
             (CollectionNames.AGENT_SKILL_VERSIONS.value, Neo4jLabel.AGENT_SKILL_VERSIONS.value),
             (CollectionNames.AGENT_SKILL_CANDIDATES.value, Neo4jLabel.AGENT_SKILL_CANDIDATES.value),
+            ("weftmem_turns", Neo4jLabel.WEFTMEM_TURNS.value),
+            ("weftmem_facts", Neo4jLabel.WEFTMEM_FACTS.value),
         ]
         for arango_key, neo4j_label in expected_pairs:
             assert COLLECTION_TO_LABEL[arango_key] == neo4j_label, (
@@ -211,7 +220,7 @@ class TestCollectionToLabelMapping:
             )
 
     def test_mapping_size(self) -> None:
-        assert len(COLLECTION_TO_LABEL) == 51
+        assert len(COLLECTION_TO_LABEL) == 53
 
     def test_all_values_are_strings(self) -> None:
         for k, v in COLLECTION_TO_LABEL.items():
