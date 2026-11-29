@@ -284,6 +284,8 @@ class WriteAck(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     turn_ids: tuple[str, ...]
+    # Facts carry their own ids; a turn write leaves this empty.
+    fact_ids: tuple[str, ...] = ()
     job_id: str | None = None
 
 

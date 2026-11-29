@@ -205,6 +205,12 @@ class OpenAICompatLLM(LLMInterface):
         timeout: float = _CALL_TIMEOUT_S,
         **kwargs: Any,  # noqa: ANN401 - the vendored base class passes provider extras
     ) -> None:
+        # Values often arrive from a .env file written on Windows, which leaves
+        # a trailing \r on every line; a CR inside a URL makes the request
+        # fail with InvalidURL, and a CR in the key fails auth.
+        model = model.strip()
+        base_url = base_url.strip()
+        api_key = api_key.strip()
         super().__init__(
             provider=provider,
             api_key=api_key,

@@ -89,6 +89,36 @@ class WeftMemEngine:
         _ = self._log_index_failures("write", outcomes)
         return WriteAck(turn_ids=tuple(t.turn_id for t in turns))
 
+    async def write_facts(self, facts: Sequence[Fact]) -> WriteAck:
+        """Store extracted facts and index them beside turns, so one query can
+        rank both. A write never displaces an existing version: closing the
+        previous one is `store.supersede`'s compare-and-set, because a plain
+        write cannot tell a stale conflict decision from a fresh observation."""
+        if not facts:
+            return WriteAck(turn_ids=())
+        if any(f.scope != facts[0].scope for f in facts):
+            raise ValueError("all facts in one write must share a scope")
+        for fact in facts:
+            await self._store.put_fact(fact)
+        items = [
+            IndexedItem(
+                item_type=ItemType.FACT,
+                item_id=f.fact_id,
+                scope=f.scope,
+                text=f.text,
+                occurred_at=f.valid_from,
+            )
+            for f in facts
+        ]
+        outcomes = await asyncio.gather(
+            *(index.upsert(items) for index in self._channels.values()),
+            # Same bargain as turns: the store is the system of record, so a
+            # failing index costs recall, not the fact.
+            return_exceptions=True,
+        )
+        _ = self._log_index_failures("write", outcomes)
+        return WriteAck(turn_ids=(), fact_ids=tuple(f.fact_id for f in facts))
+
     async def forget(self, scope: Scope) -> ForgetReport:
         """Erase what `scope` owns from the store and every index. Unlike
         writes, an index failure here is raised: a forget that leaves text
