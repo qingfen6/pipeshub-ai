@@ -237,3 +237,9 @@ node_modules
 !/.claude/rules/
 !/.claude/skills/
 !/.claude/agents/
+
+# WeftMem eval datasets (third-party, large; download separately)
+evals/weftmem/data/
+# Eval run outputs and the local API key file (never committed)
+evals/weftmem/runs/
+evals/weftmem/.env.local
