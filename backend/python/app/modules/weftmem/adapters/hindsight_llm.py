@@ -249,8 +249,13 @@ class OpenAICompatLLM(LLMInterface):
         strict_schema: bool = False,
         cached_prefix: str | None = None,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        **kwargs: Any,
     ) -> LLMCallResult:
-        del scope, cached_prefix, attempt_context, strict_schema
+        # Upstream's wrapper accepts provider-specific keywords (prompt_cache,
+        # reasoning_effort, …) and forwards the ones the chosen provider knows.
+        # We have one provider and no prompt caching, so extras are ignored
+        # rather than rejected: a rejection would break the call site.
+        del scope, cached_prefix, attempt_context, strict_schema, kwargs
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": [_sanitize_message(message) for message in messages],

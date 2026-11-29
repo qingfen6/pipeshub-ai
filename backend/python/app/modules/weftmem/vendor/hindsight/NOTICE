@@ -35,6 +35,8 @@ Vendored files (unmodified unless noted)
   retain/types.py               engine/retain/types.py           (pulled in by fact_extraction)
   retain/entity_labels.py       engine/retain/entity_labels.py   (pulled in by retain/types)
   retain/attachment_content.py  engine/retain/attachment_content.py
+  prompt_utils.py               engine/prompt_utils.py           (deferred import from extraction)
+  retain/orchestrator.py        engine/retain/orchestrator.py    (SUBSET: see below)
 
 Not vendored, replaced by our own code in ``weftmem/adapters/hindsight_llm.py``
 --------------------------------------------------------------------------------
@@ -68,6 +70,20 @@ Modifications
       `OutputTooLongError`, `parse_llm_json`, `reask_messages`,
       `sanitize_llm_output`, `sanitize_value`, `count_tokens`,
       `truncate_to_tokens`) are declared in its `__all__`.
+  retain/orchestrator.py
+      A SUBSET, not a copy: the real file is the stage that writes facts to
+      PostgreSQL (get_memories, fq_table, db_utils). Extraction imports exactly
+      one pure helper from it (`parse_datetime_flexible`), so this file holds
+      that function verbatim and nothing else. The persistence stage is
+      replaced by WeftMem's own stores. If extraction ever needs another symbol
+      from the orchestrator, this subset stops being one and that decision has
+      to be taken deliberately.
+
+Not vendored on purpose (beyond the two above)
+----------------------------------------------
+  engine/db, engine/retain/orchestrator.py's persistence half, engine/memories,
+  engine/task_backend, engine/db_utils
+      Everything that writes to PostgreSQL. WeftMem keeps its own storage ports.
 
 Not vendored on purpose
 -----------------------

@@ -1622,7 +1622,7 @@ def _build_extraction_prompt_and_schema(config) -> ExtractionPrompt:
     # CachedContent serves every bank, and the mission rides in the per-request
     # user message via _retain_mission_preamble(). The {retain_mission_section}
     # placeholder is kept (templates still reference it) but always empty here.
-    from hindsight_api.engine.prompt_utils import default_language_section, escape_for_prompt
+    from ..prompt_utils import default_language_section, escape_for_prompt
 
     retain_mission_section = ""
 
@@ -2002,7 +2002,7 @@ def _build_user_message(
             "when the fact could not be stated without looking at it."
         )
 
-    from hindsight_api.engine.prompt_utils import default_language_section
+    from ..prompt_utils import default_language_section
 
     reminder = default_language_section(_LANGUAGE_REMINDER, output_language).rstrip()
     reminders = [r for r in (reminder, _CUSTOM_INSTRUCTIONS_REMINDER if custom_instructions else "") if r]
