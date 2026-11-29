@@ -6,8 +6,6 @@ silent fallback: a note budget share of 7 would leave no turn space at all.
 
 from __future__ import annotations
 
-import pytest
-
 from app.agents.agent_loop.weftmem_wiring import (
     fact_budget_share,
     index_kind,

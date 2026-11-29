@@ -42,6 +42,7 @@ from app.utils.env_utils import env_bool
 from app.utils.streaming import parse_confidence_from_answer
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from logging import Logger
 
     from app.agent_loop_lib.core.scope import RunScope
@@ -51,8 +52,9 @@ if TYPE_CHECKING:
     from app.agents.agent_loop.context import AgentContext
     from app.config.configuration_service import ConfigurationService
     from app.modules.weftmem.adapters.qdrant_index import Embedder
-    from app.modules.weftmem.models import RecallResult
+    from app.modules.weftmem.models import Fact, RecallResult
     from app.modules.weftmem.ports import MemoryStore, Reranker, SearchIndex
+    from app.modules.weftmem.vendor.hindsight.llm_interface import LLMInterface
     from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
     from app.services.vector_db.interface.vector_db import IVectorDBService
 
@@ -120,6 +122,14 @@ RERANK_ENV_VAR = "PIPESHUB_WEFTMEM_RERANK"
 #: 1.0 a fact-rich index packs the note with facts and cuts the dialogue line
 #: that holds the answer verbatim. 0.6 comes from measuring that.
 FACT_SHARE_ENV_VAR = "PIPESHUB_WEFTMEM_FACT_SHARE"
+#: Folds repeated facts about one entity into a summary fact ("walked his
+#: turtles twice"). Off by default: it costs one model call per entity block and
+#: has no measured gain yet.
+CONSOLIDATE_ENV_VAR = "PIPESHUB_WEFTMEM_CONSOLIDATE"
+_CONSOLIDATE_MODES = ("off", "on")
+#: One call per entity block, a few in flight, so the bound is the whole pass,
+#: not one call. It runs after the answer, so it never delays the turn.
+CONSOLIDATE_TIMEOUT_S = 120.0
 
 NOTE_HEADER = (
     "Memory from earlier conversations with this user. It is background "
@@ -215,6 +225,42 @@ def fact_budget_share(raw: str | None = None) -> float:
             )
         return FACT_BUDGET_SHARE
     return value
+
+
+def consolidate_enabled(raw: str | None = None) -> bool:
+    """Whether repeated facts are folded into summary facts. ``off`` unless
+    ``PIPESHUB_WEFTMEM_CONSOLIDATE`` is ``on``; any other value falls back to
+    off and warns once, like every other switch here."""
+    return _switch(CONSOLIDATE_ENV_VAR, raw, _CONSOLIDATE_MODES) == "on"
+
+
+async def consolidate_facts(
+    engine: WeftMemEngine,
+    llm: LLMInterface,
+    facts: Sequence[Fact],
+) -> int:
+    """Write summary facts for the repeats among ``facts`` and return how many.
+
+    ``facts`` must share one scope. The originals stay as they are: the summary
+    is added beside them. Fail-open: a model outage or a bad answer costs the
+    summaries, never the caller, so this returns 0 and logs instead of raising.
+    """
+    if not consolidate_enabled() or not facts:
+        return 0
+    try:
+        # Imported here so that the default (off) path never loads the vendored
+        # consolidation code.
+        from app.modules.weftmem.adapters.consolidator import FactConsolidator
+
+        summaries = await asyncio.wait_for(
+            FactConsolidator(llm).consolidate(facts), CONSOLIDATE_TIMEOUT_S
+        )
+        if summaries:
+            _ = await engine.write_facts(summaries)
+    except Exception as exc:  # fail open, see the module docstring
+        logger.warning("weftmem consolidation skipped: %r", exc)
+        return 0
+    return len(summaries)
 
 
 def default_engine() -> WeftMemEngine:
@@ -538,8 +584,11 @@ def weftmem_write(
 
 
 __all__ = [
+    "CONSOLIDATE_ENV_VAR",
     "MEMORY_NOTE_MAX_TOKENS",
     "WEFTMEM_ENV_VAR",
+    "consolidate_enabled",
+    "consolidate_facts",
     "default_engine",
     "engine_for",
     "index_kind",

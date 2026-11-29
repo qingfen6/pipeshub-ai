@@ -37,6 +37,89 @@ Vendored files (unmodified unless noted)
   retain/attachment_content.py  engine/retain/attachment_content.py
   prompt_utils.py               engine/prompt_utils.py           (deferred import from extraction)
   retain/orchestrator.py        engine/retain/orchestrator.py    (SUBSET: see below)
+  consolidation/prompts.py      engine/consolidation/prompts.py  (MODIFIED)
+  consolidation/consolidator.py engine/consolidation/consolidator.py (SUBSET: see below)
+  consolidation/triage.py       engine/consolidation/triage.py   (SUBSET: see below)
+  consolidation/__init__.py     engine/consolidation/__init__.py (REPLACED: see below)
+
+Consolidation (D2): what was taken and what was left
+----------------------------------------------------
+Upstream commit c828c7e, ``engine/consolidation/``. Only decision and prompt
+code is copied; every segment of ``consolidator.py`` is cut out of the upstream
+file by AST line range and keeps its upstream text, so a re-copy is a re-run
+of the same cut.
+
+  consolidation/consolidator.py   SUBSET, 4,353 lines upstream -> 507 here.
+      Copied (in upstream order): ``logger``, ``_unique_source_ids``,
+      ``_advertise_required``, ``_CreateAction``, ``_UpdateAction``,
+      ``_DeleteAction``, ``_SkipAction``, ``_ConsolidationBatchResponse``,
+      ``_validate_items``, ``_ObservationChange``, ``_FactDecision``,
+      ``_FactBatchResponse`` (with ``with_real_ids`` and ``to_actions``, the
+      pure decision function), ``_SourceAggregation``,
+      ``_aggregate_source_fields``, ``_end_sentence``,
+      ``_MAX_EARLIER_STATES``, ``_EARLIER_STATE_START``,
+      ``_with_earlier_states``, ``_build_fact_response_model``, ``_as_dt``,
+      ``_prompt_time``, ``_min_date``, ``_max_date``, ``_call_with_one_reask``.
+      Reason: this is the part that turns a model answer into creates and
+      updates, and the part that merges dates over source facts. None of it
+      touches a database.
+  consolidation/triage.py         SUBSET, 241 lines upstream -> 17 here.
+      Only ``fact_sentence``. The rest asks a hosted decision model whether a
+      fact restates an observation; that client (``engine/decision_model.py``)
+      needs aiohttp sessions, global config and tracing. Triage only saves LLM
+      calls, so leaving it out changes cost, not decisions.
+  consolidation/prompts.py        whole file, one import changed (below).
+  consolidation/__init__.py       REPLACED by a docstring. Upstream re-exports
+      ``run_consolidation_job``, the PostgreSQL job runner.
+
+Changed lines in the consolidation files (every upstream import that was
+rewritten):
+  prompts.py   line 3  ``from hindsight_api.engine.prompt_utils import (...)``
+      -> ``from ..prompt_utils import (...)``. The upstream file names the
+      installed package; inside WeftMem it must resolve relatively. Depth:
+      ``vendor/hindsight/consolidation/x.py`` -> ``..y``.
+  consolidator.py   imports ``reask_messages`` and ``sanitize_llm_output`` from
+      ``weftmem.adapters.hindsight_llm`` (the same bridge ``fact_extraction``
+      uses) instead of upstream's ``..llm_wrapper``, which is not vendored.
+  consolidator.py   imports ``finite_utc`` from ``..stored_dates`` where
+      upstream wrote ``from ..stored_dates import bank_timezone, finite_utc``;
+      ``bank_timezone`` is only used by the function that was not copied.
+  consolidator.py   ``from .prompts``/``.triage`` and the ``..db``, ``..memories``,
+      ``..schema``, ``..llm_trace``, ``..document_history``, ``..bank_life``,
+      ``..db_utils``, ``...config``, ``...metrics``, ``...worker``,
+      ``...operation_runs``, ``...extensions`` imports are dropped with the
+      code that used them.
+  Function-body imports: the copied segments contain none. Upstream's
+  deferred imports sit in functions that were not copied (``from ..memories
+  import get_memories`` in ``_dedup_adjudicate``, ``from ...config import
+  get_config`` in ``_apply_update_action``, ``from ...tracing import ...`` in
+  ``_find_related_observations``, ``from ..response_models import ...`` in
+  ``preview_consolidation_strategies``) and are gone with them. A test
+  (``test_consolidator.py``) walks every function body in
+  ``vendor/hindsight/consolidation`` and fails on any ``hindsight_api`` import,
+  any forbidden module and any relative import that does not resolve.
+
+Consolidation: deliberately not copied
+  consolidator.py: ``run_consolidation_job`` and ``_run_consolidation_job``
+      (read pending rows, loop batches, stamp ``consolidated_at``; asyncpg and
+      ``fq_table``), ``_process_memory_batch`` (one transaction per batch),
+      ``_apply_*``/``_execute_delete_action``/``_fold_deleted_evidence``/
+      ``_append_observation_history`` (INSERT/UPDATE/DELETE), the dedup and fold
+      paths (``_dedup_adjudicate`` and friends: nearest-observation probe by
+      embedding in the database), ``_fetch_unconsolidated_rows``,
+      ``_count_*``, ``_find_related_observations`` (recall against the
+      database), ``_consolidate_batch_with_llm`` (assembles the prompt but also
+      reads ``get_config``, the metrics collector and the retry ladder; our
+      caller assembles the same prompt from ``prompts.py``), scope-limit and
+      strategy parsing (bank configuration), ``ConsolidationPerfLog``,
+      ``_trigger_mental_model_refreshes``.
+  triage.py: ``triage_facts``, ``triage_model``, ``stated_after``.
+  engine/decision_model.py, engine/memories, engine/db, engine/db_utils,
+  engine/task_backend, engine/bank_life, engine/document_history,
+  engine/llm_trace, engine/schema: database, host config or hosted services.
+  Their absence is why ``to_actions`` is called with an empty observation pool:
+  WeftMem keeps no observations table, so the only action it reads is
+  ``creates``.
 
 Not vendored, replaced by our own code in ``weftmem/adapters/hindsight_llm.py``
 --------------------------------------------------------------------------------
@@ -79,6 +162,19 @@ Modifications
       from the orchestrator, this subset stops being one and that decision has
       to be taken deliberately.
 
+Known gap in earlier files (found while adding consolidation, NOT changed here)
+  retain/fact_extraction.py still holds relative imports that resolve to
+  nothing in this tree: ``...config`` and ``.attachment_store`` (under
+  ``TYPE_CHECKING``, so harmless at runtime), and ``..db_utils`` /
+  ``..task_backend`` inside three batch-API functions
+  (``_write_batch_extraction_errors`` and two more, lines ~3002, 3066, 3206),
+  which run only when ``retain_batch_enabled`` is True. Our bridge reports
+  ``supports_batch_api() == False`` and ``HindsightRetainConfig`` fixes the
+  flag off, so they are not reached. ``operation_metadata.py`` has one
+  ``TYPE_CHECKING`` import of ``.mental_model_refresh``. Left as is so this
+  change stays about consolidation; deleting or stubbing them is a decision
+  for whoever next touches the extraction vendor.
+
 Not vendored on purpose (beyond the two above)
 ----------------------------------------------
   engine/db, engine/retain/orchestrator.py's persistence half, engine/memories,
@@ -91,10 +187,10 @@ Not vendored on purpose
       They require PostgreSQL (asyncpg/SQLAlchemy); WeftMem keeps its own
       storage ports (Neo4j / Qdrant / in-memory) and calls the algorithms with
       data it owns.
-  engine/consolidation/consolidator.py
-      It imports the Postgres-backed db/storage layer. Only its pure decision
-      function (`to_actions`) is ported, in our own module, so belief evolution
-      stays reviewable without the storage stack.
+  engine/consolidation/consolidator.py (whole file)
+      Superseded by the SUBSET listed under "Consolidation" above: the pure
+      decision code (`to_actions` and its schema) is copied in place, the rest
+      is not.
 
 Updating
 --------
