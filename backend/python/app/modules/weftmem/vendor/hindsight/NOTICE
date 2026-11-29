@@ -22,6 +22,31 @@ Vendored files (unmodified unless noted)
   stored_dates.py               engine/stored_dates.py
   search/types.py               engine/search/types.py
   search/recall_boost.py        engine/search/recall_boost.py
+  llm_interface.py              engine/llm_interface.py
+  response_models.py            engine/response_models.py
+  structured_output.py          engine/structured_output.py
+  operation_metadata.py         engine/operation_metadata.py
+  remote_retry.py               engine/remote_retry.py
+  metadata_utils.py             engine/metadata_utils.py
+  trigram.py                    engine/trigram.py
+  search/tags.py                engine/search/tags.py            (pulled in by response_models)
+  search/tag_resolution.py      engine/search/tag_resolution.py  (pulled in by response_models)
+  retain/fact_extraction.py     engine/retain/fact_extraction.py (MODIFIED)
+  retain/types.py               engine/retain/types.py           (pulled in by fact_extraction)
+  retain/entity_labels.py       engine/retain/entity_labels.py   (pulled in by retain/types)
+  retain/attachment_content.py  engine/retain/attachment_content.py
+
+Not vendored, replaced by our own code in ``weftmem/adapters/hindsight_llm.py``
+--------------------------------------------------------------------------------
+  engine/llm_wrapper.py   a 2,196-line factory over a dozen provider SDKs
+                          (Nous, xAI OAuth, ChatGPT, Vertex, LiteLLM). Only five
+                          helpers were needed; they are copied there verbatim
+                          (``sanitize_text``/``sanitize_llm_output``,
+                          ``sanitize_value``, ``reask_messages``) or reimplemented
+                          with the standard library (``parse_llm_json``).
+  engine/token_encoding.py  needs the compiled ``toktok`` tokenizer; the bridge
+                          supplies a 4-chars-per-token estimate instead, used only
+                          to size batching and neighbour windows.
 
 Modifications
 -------------
@@ -35,6 +60,14 @@ Modifications
       relative imports as well. Upstream resolves the same circularity through
       the installed package name; inside WeftMem there is no such name.
       No logic changed.
+  retain/fact_extraction.py
+      Its two import lines point at the bridge instead of the modules we chose
+      not to vendor: `..llm_wrapper` -> `weftmem.adapters.hindsight_llm` and
+      `..token_encoding` -> `weftmem.adapters.hindsight_llm`. No logic changed.
+      The two name pairs the bridge provides (`AnyLLMProvider`,
+      `OutputTooLongError`, `parse_llm_json`, `reask_messages`,
+      `sanitize_llm_output`, `sanitize_value`, `count_tokens`,
+      `truncate_to_tokens`) are declared in its `__all__`.
 
 Not vendored on purpose
 -----------------------
