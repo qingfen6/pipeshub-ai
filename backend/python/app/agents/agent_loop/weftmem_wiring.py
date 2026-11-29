@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from app.agent_loop_lib.hooks.events import HookEvent
 from app.agent_loop_lib.hooks.middleware.builtin.memory_recall import MEMORY_NOTE
-from app.modules.weftmem.engine import WeftMemEngine
+from app.modules.weftmem.engine import FACT_BUDGET_SHARE, WeftMemEngine
 from app.modules.weftmem.lexical_index import InMemoryLexicalIndex
 from app.modules.weftmem.memory_store import InMemoryMemoryStore
 from app.modules.weftmem.models import (
@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from app.config.configuration_service import ConfigurationService
     from app.modules.weftmem.adapters.qdrant_index import Embedder
     from app.modules.weftmem.models import RecallResult
-    from app.modules.weftmem.ports import MemoryStore, SearchIndex
+    from app.modules.weftmem.ports import MemoryStore, Reranker, SearchIndex
     from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
     from app.services.vector_db.interface.vector_db import IVectorDBService
 
@@ -63,7 +63,7 @@ STORE_ENV_VAR = "PIPESHUB_WEFTMEM_STORE"
 INDEX_ENV_VAR = "PIPESHUB_WEFTMEM_INDEX"
 
 _STORE_KINDS = ("memory", "neo4j")
-_INDEX_KINDS = ("lexical", "qdrant")
+_INDEX_KINDS = ("lexical", "qdrant", "dense")
 DENSE_COLLECTION = "weftmem_memory"
 
 def _env_int(name: str, default: int) -> int:
@@ -112,6 +112,14 @@ WRITE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_WRITE_TIMEOUT_S", 20.0)
 #: process is the price of a misconfigured Neo4j/Qdrant; after that the
 #: fallback is cached and chat is unaffected.
 ENGINE_BUILD_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_ENGINE_TIMEOUT_S", 30.0)
+
+#: Cross-encoder reranking. Off by default: it loads a model and costs latency,
+#: so it is turned on where the ordering gain has been measured.
+RERANK_ENV_VAR = "PIPESHUB_WEFTMEM_RERANK"
+#: Share of the note's token budget facts may claim. The rest is turn space: at
+#: 1.0 a fact-rich index packs the note with facts and cuts the dialogue line
+#: that holds the answer verbatim. 0.6 comes from measuring that.
+FACT_SHARE_ENV_VAR = "PIPESHUB_WEFTMEM_FACT_SHARE"
 
 NOTE_HEADER = (
     "Memory from earlier conversations with this user. It is background "
@@ -168,9 +176,45 @@ def store_kind(raw: str | None = None) -> str:
 
 
 def index_kind(raw: str | None = None) -> str:
-    """``lexical`` (default, in-process) or ``qdrant``. Reads
+    """``lexical`` (default, in-process), ``dense`` or ``qdrant``. Reads
     ``PIPESHUB_WEFTMEM_INDEX`` when ``raw`` is omitted."""
     return _switch(INDEX_ENV_VAR, raw, _INDEX_KINDS)
+
+
+def rerank_enabled(raw: str | None = None) -> bool:
+    """Whether recall reranks with a cross-encoder.
+
+    Unset is off: it loads a model and adds latency, and a deployment should
+    turn it on where the ordering gain was measured.
+    """
+    value = (raw if raw is not None else os.environ.get(RERANK_ENV_VAR, "")) or ""
+    return value.strip().lower() in {"1", "on", "true", "yes"}
+
+
+def fact_budget_share(raw: str | None = None) -> float:
+    """Share of the note's token budget facts may claim (see the constant).
+
+    A bad value falls back to the default and says so once, the same rule
+    `_switch` follows: a misconfigured number must not stop chat from working.
+    """
+    text = raw if raw is not None else os.environ.get(FACT_SHARE_ENV_VAR, "")
+    if not text:
+        return FACT_BUDGET_SHARE
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1.0
+    if not 0.0 <= value <= 1.0:
+        if text not in _warned_switch:
+            _warned_switch.add(text)
+            logger.warning(
+                "%s=%r is not a fraction in 0..1; using %.2f",
+                FACT_SHARE_ENV_VAR,
+                text,
+                FACT_BUDGET_SHARE,
+            )
+        return FACT_BUDGET_SHARE
+    return value
 
 
 def default_engine() -> WeftMemEngine:
@@ -252,6 +296,12 @@ async def _build_engine(
         store = InMemoryMemoryStore()
 
     channels: dict[Channel, SearchIndex] = {Channel.LEXICAL: InMemoryLexicalIndex()}
+    if index_name == "dense":
+        # Local encoder: no vector database, so a semantic channel can be tried
+        # on a workstation or in an evaluation without standing up Qdrant.
+        from app.modules.weftmem.adapters.dense_local_index import DenseLocalIndex
+
+        channels[Channel.DENSE] = DenseLocalIndex()
     if index_name == "qdrant":
         from app.modules.weftmem.adapters.qdrant_index import QdrantSearchIndex
         from app.services.vector_db.vector_db_provider_factory import (
@@ -264,7 +314,19 @@ async def _build_engine(
         channels[Channel.DENSE] = QdrantSearchIndex(
             vector_db, await _build_embedder(config_service), DENSE_COLLECTION
         )
-    return WeftMemEngine(store, channels)
+    reranker: Reranker | None = None
+    if rerank_enabled():
+        # Off by default: it loads a model and adds latency, so a deployment opts
+        # in once the ordering it buys has been measured on its own traffic.
+        from app.modules.weftmem.adapters.rerank import CrossEncoderReranker
+
+        reranker = CrossEncoderReranker()
+    return WeftMemEngine(
+        store,
+        channels,
+        reranker=reranker,
+        fact_budget_share=fact_budget_share(),
+    )
 
 
 def _embedding_configs(ai_models: object) -> list[object] | None:

@@ -68,6 +68,7 @@ class WeftMemEngine:
         count_tokens: Callable[[str], int] = estimate_tokens,
         reranker: Reranker | None = None,
         rerank_top_n: int = RERANK_TOP_N,
+        fact_budget_share: float = FACT_BUDGET_SHARE,
     ) -> None:
         super().__init__()
         if not channels:
@@ -78,6 +79,7 @@ class WeftMemEngine:
         # Optional: without one, recall is exactly what fusion produced.
         self._reranker = reranker
         self._rerank_top_n = rerank_top_n
+        self._fact_budget_share = fact_budget_share
 
     async def write_turns(self, turns: Sequence[Turn]) -> WriteAck:
         """Store verbatim turns and make them searchable. One call writes for
@@ -178,7 +180,7 @@ class WeftMemEngine:
         fused = rrf(rankings)
         hits = await self._materialize(query, fused)
         hits = await self._maybe_rerank(query, hits)
-        kept, used = _pack_by_kind(hits, query.max_tokens)
+        kept, used = _pack_by_kind(hits, query.max_tokens, self._fact_budget_share)
         if query.max_hits is not None and len(kept) > query.max_hits:
             # A count ceiling on top of the token budget: the budget answers
             # "how much window", this answers "how many items". Past a point
@@ -325,7 +327,7 @@ async def _no_turns() -> list[Turn]:
 
 
 def _pack_by_kind(
-    hits: Sequence[RecallHit], max_tokens: int
+    hits: Sequence[RecallHit], max_tokens: int, fact_share: float = FACT_BUDGET_SHARE
 ) -> tuple[list[RecallHit], int]:
     """Fill the note with turns and facts under one budget, capping the facts'
     share so a fact-rich index cannot starve the dialogue.
@@ -340,7 +342,7 @@ def _pack_by_kind(
     if not facts or not turns:
         kept, used = pack(facts_deduped, max_tokens, lambda hit: hit.tokens)
         return kept, used
-    turn_floor = max(max_tokens - int(max_tokens * FACT_BUDGET_SHARE), 0)
+    turn_floor = max(max_tokens - int(max_tokens * fact_share), 0)
     kept_turns, used_turns = pack(turns, turn_floor, lambda hit: hit.tokens)
     kept_facts, _ = pack(facts, max_tokens - used_turns, lambda hit: hit.tokens)
     keep_ids = {id(hit) for hit in (*kept_turns, *kept_facts)}
