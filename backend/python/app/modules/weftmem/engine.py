@@ -20,7 +20,7 @@ from app.modules.weftmem.models import (
     Turn,
     WriteAck,
 )
-from app.modules.weftmem.ports import IndexedItem
+from app.modules.weftmem.ports import IndexedItem, Reranker
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -45,6 +45,20 @@ def estimate_tokens(text: str) -> int:
     return cjk + (len(text) - cjk + 3) // 4
 
 
+#: Facts are dense and self-contained; turns keep the wording an answer may
+#: need verbatim. Left to a single greedy fill, facts take over: measured on
+#: conv-42, 26-37 of every 40-70 hits were facts, and the note (1,750 tokens)
+#: ended up almost all facts -- the dialogue line holding the answer was cut.
+#: This reserves the rest of the budget for turns, computed from the actual
+#: numbers rather than guessed.
+FACT_BUDGET_SHARE = 0.6
+
+#: How many fused hits reach the cross-encoder. Wide enough to fill a note (40
+#: hits of ~40 tokens each fills a 2,000-token budget), narrow enough that
+#: reranking that many pairs stays well under a second on CPU.
+RERANK_TOP_N = 40
+
+
 class WeftMemEngine:
     def __init__(
         self,
@@ -52,6 +66,8 @@ class WeftMemEngine:
         channels: Mapping[Channel, SearchIndex],
         *,
         count_tokens: Callable[[str], int] = estimate_tokens,
+        reranker: Reranker | None = None,
+        rerank_top_n: int = RERANK_TOP_N,
     ) -> None:
         super().__init__()
         if not channels:
@@ -59,6 +75,9 @@ class WeftMemEngine:
         self._store = store
         self._channels = dict(channels)
         self._count_tokens = count_tokens
+        # Optional: without one, recall is exactly what fusion produced.
+        self._reranker = reranker
+        self._rerank_top_n = rerank_top_n
 
     async def write_turns(self, turns: Sequence[Turn]) -> WriteAck:
         """Store verbatim turns and make them searchable. One call writes for
@@ -158,6 +177,7 @@ class WeftMemEngine:
         rankings = await self._search_channels(query)
         fused = rrf(rankings)
         hits = await self._materialize(query, fused)
+        hits = await self._maybe_rerank(query, hits)
         kept, used = _pack_by_kind(hits, query.max_tokens)
         if query.max_hits is not None and len(kept) > query.max_hits:
             # A count ceiling on top of the token budget: the budget answers
@@ -173,8 +193,25 @@ class WeftMemEngine:
             candidates=MappingProxyType({c: len(r) for c, r in rankings.items()}),
         )
 
-    async def _search_channels(
-        self, query: RecallQuery
+    async def _maybe_rerank(
+        self, query: RecallQuery, hits: list[RecallHit]
+    ) -> list[RecallHit]:
+        """Reorder the fused hits with a cross-encoder, or leave them alone.
+
+        Fail-open: a reranker is an ordering improvement, so its failure must not
+        turn into a recall failure — the fused order is still a valid answer.
+        """
+        if self._reranker is None or not hits:
+            return hits
+        try:
+            return await self._reranker.rerank(
+                query.query, hits, top_n=self._rerank_top_n
+            )
+        except Exception as exc:
+            logger.warning("weftmem rerank skipped: %r", exc)
+            return hits
+
+    async def _search_channels(        self, query: RecallQuery
     ) -> dict[Channel, list[IndexHit]]:
         limit = CANDIDATES_PER_CHANNEL[query.depth]
         channels = list(self._channels.items())
@@ -285,13 +322,6 @@ async def _no_turns() -> list[Turn]:
     return []
 
 
-#: Facts are dense and self-contained; turns keep the wording an answer may
-#: need verbatim. Left to a single greedy fill, facts take over: measured on
-#: conv-42, 26-37 of every 40-70 hits were facts, and the note (1,750 tokens)
-#: ended up almost all facts -- the dialogue line holding the answer was cut.
-#: This reserves the rest of the budget for turns, computed from the actual
-#: numbers rather than guessed.
-FACT_BUDGET_SHARE = 0.6
 
 
 def _pack_by_kind(

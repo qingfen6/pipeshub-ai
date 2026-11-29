@@ -16,9 +16,16 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from app.modules.weftmem.models import Fact, ItemType, Scope, Turn
+    from app.modules.weftmem.models import Fact, ItemType, RecallHit, Scope, Turn
 
-__all__ = ["IndexHit", "IndexedItem", "MemoryStore", "OwnershipError", "SearchIndex"]
+__all__ = [
+    "IndexHit",
+    "IndexedItem",
+    "MemoryStore",
+    "OwnershipError",
+    "Reranker",
+    "SearchIndex",
+]
 
 
 class OwnershipError(ValueError):
@@ -116,4 +123,19 @@ class SearchIndex(Protocol):
     ) -> list[IndexHit]:
         """Best first. `as_of=None` searches current items only; a moment
         searches items whose event-time window contains it."""
+        ...
+
+
+class Reranker(Protocol):
+    """Reads a question and a passage together and reorders what fusion found.
+
+    Separate from `SearchIndex` on purpose: a channel ranks passages without
+    seeing the pairs, a reranker sees them, and mixing the two would hide which
+    one produced the order.
+    """
+
+    async def rerank(
+        self, query: str, hits: Sequence[RecallHit], *, top_n: int
+    ) -> list[RecallHit]:
+        """Best `top_n` of `hits` for `query`; scores stay as fusion left them."""
         ...
