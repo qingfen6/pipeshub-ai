@@ -56,6 +56,26 @@ def test_core_files_are_found() -> None:
     assert len(_core_files()) >= 5
 
 
+VENDOR_DIR = CORE_DIR / "vendor"
+
+
+def test_vendor_imports_only_stdlib_and_itself() -> None:
+    """Vendored code is reviewed and updated as-is, so it may never reach into
+    the host: that would make the next upstream re-copy a merge instead of a
+    file swap. Stdlib and its own subtree are the whole allowance."""
+    vendor_package = f"{PACKAGE}.vendor"
+    offenders: list[str] = []
+    for path in sorted(VENDOR_DIR.rglob("*.py")):
+        for module in _imports(path):
+            top = module.split(".")[0]
+            if module == vendor_package or module.startswith(vendor_package + "."):
+                continue
+            if top in sys.stdlib_module_names or top in ALLOWED_THIRD_PARTY:
+                continue
+            offenders.append(f"{path.name} -> {module}")
+    assert offenders == []
+
+
 @pytest.mark.parametrize("path", _core_files(), ids=lambda p: p.name)
 def test_core_imports_nothing_from_the_host(path: Path) -> None:
     bad = [m for m in _imports(path) if not _allowed(m)]

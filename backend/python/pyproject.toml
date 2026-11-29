@@ -2,6 +2,10 @@
 line-length = 88
 target-version = "py312"
 src = ["."]
+# Vendored MIT code (see the NOTICE beside it) is updated by re-copying the
+# upstream file, so reformatting or re-linting it here would turn every update
+# into a merge. Our own modules stay fully linted.
+extend-exclude = ["app/modules/weftmem/vendor"]
 
 [tool.ruff.lint]
 select = [
@@ -414,7 +418,9 @@ dev = ["ruff==0.17.2", "pyright", "sqlglot>=27,<28", "pytest", "pytest-xdist", "
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["app"]
-exclude = ["venv", ".venv", "**/__pycache__", "**/node_modules"]
+# Vendored third-party code is checked upstream, not against our strict profile,
+# and it is replaced wholesale — the same reason ruff excludes it.
+exclude = ["venv", ".venv", "**/__pycache__", "**/node_modules", "app/modules/weftmem/vendor"]
 
 # --- Overrides from strict defaults (everything else is "error") ---
 

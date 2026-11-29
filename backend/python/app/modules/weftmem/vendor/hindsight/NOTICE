@@ -1,0 +1,55 @@
+Hindsight core, vendored into WeftMem
+=====================================
+
+Source:    https://github.com/vectorize-io/hindsight  (MIT, see ./LICENSE)
+Commit:    c828c7e41527d0c4916cac0ba2b56334fed4a79d  (2026-11-27)
+Upstream path prefix: hindsight-api-slim/hindsight_api/engine/
+
+Copyright (c) 2025 Vectorize AI, Inc. — MIT License, full text in ./LICENSE.
+
+Why vendored
+------------
+WeftMem reuses Hindsight's algorithms (temporal period parsing, recall boosting,
+observation clustering) instead of reimplementing them, so the memory layer
+inherits behaviour that has been tested upstream. Only self-contained modules
+are vendored: nothing here talks to a database, and nothing here imports the
+host application, so the code can be read and reviewed in isolation.
+
+Vendored files (unmodified unless noted)
+----------------------------------------
+  temporal_periods.py           engine/temporal_periods.py            (MODIFIED)
+  chinese_temporal_periods.py   engine/chinese_temporal_periods.py   (MODIFIED)
+  stored_dates.py               engine/stored_dates.py
+  search/types.py               engine/search/types.py
+  search/recall_boost.py        engine/search/recall_boost.py
+
+Modifications
+-------------
+  chinese_temporal_periods.py
+      The absolute import `from hindsight_api.engine.temporal_periods import ...`
+      became `from .temporal_periods import ...` so the module resolves inside
+      this package. No logic changed.
+  temporal_periods.py
+      Its two deferred imports of `hindsight_api.engine.chinese_temporal_periods`
+      (one at the module level of a helper, one inside a function) became
+      relative imports as well. Upstream resolves the same circularity through
+      the installed package name; inside WeftMem there is no such name.
+      No logic changed.
+
+Not vendored on purpose
+-----------------------
+  engine/db, engine/storage, engine/sql, engine/providers
+      They require PostgreSQL (asyncpg/SQLAlchemy); WeftMem keeps its own
+      storage ports (Neo4j / Qdrant / in-memory) and calls the algorithms with
+      data it owns.
+  engine/consolidation/consolidator.py
+      It imports the Postgres-backed db/storage layer. Only its pure decision
+      function (`to_actions`) is ported, in our own module, so belief evolution
+      stays reviewable without the storage stack.
+
+Updating
+--------
+Re-copy the files above from the same upstream path at the new commit, re-apply
+the one import change, and update this file. Keep the diff to that single line:
+vendored code is not ours to refactor, and a small diff makes the next update
+reviewable.
