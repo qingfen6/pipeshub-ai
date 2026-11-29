@@ -177,7 +177,7 @@ class WeftMemEngine:
 
     async def recall(self, query: RecallQuery) -> RecallResult:
         rankings = await self._search_channels(query)
-        fused = rrf(rankings)
+        fused = rrf(rankings, boosts=query.channel_boosts)
         hits = await self._materialize(query, fused)
         hits = await self._maybe_rerank(query, hits)
         kept, used = _pack_by_kind(hits, query.max_tokens, self._fact_budget_share)

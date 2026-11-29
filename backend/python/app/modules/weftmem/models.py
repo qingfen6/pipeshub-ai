@@ -220,6 +220,10 @@ class RecallQuery(BaseModel):
     item_types: frozenset[ItemType] = frozenset(ItemType)
     as_of: datetime | None = None
     include_history: bool = False
+    #: Per-channel weight in fusion (1.0 is neutral). A boosted channel's ranks
+    #: are divided before their RRF contribution, so it wins ties without being
+    #: able to override another channel's vote. Empty means plain fusion.
+    channel_boosts: Mapping[Channel, float] = Field(default_factory=dict[Channel, float])
 
     _aware = field_validator("as_of")(_require_aware)
 
