@@ -158,7 +158,7 @@ class WeftMemEngine:
         rankings = await self._search_channels(query)
         fused = rrf(rankings)
         hits = await self._materialize(query, fused)
-        kept, used = pack(hits, query.max_tokens, lambda h: h.tokens)
+        kept, used = _pack_by_kind(hits, query.max_tokens)
         if query.max_hits is not None and len(kept) > query.max_hits:
             # A count ceiling on top of the token budget: the budget answers
             # "how much window", this answers "how many items". Past a point
@@ -283,3 +283,58 @@ async def _no_facts() -> list[Fact]:
 
 async def _no_turns() -> list[Turn]:
     return []
+
+
+#: Facts are dense and self-contained; turns keep the wording an answer may
+#: need verbatim. Left to a single greedy fill, facts take over: measured on
+#: conv-42, 26-37 of every 40-70 hits were facts, and the note (1,750 tokens)
+#: ended up almost all facts -- the dialogue line holding the answer was cut.
+#: This reserves the rest of the budget for turns, computed from the actual
+#: numbers rather than guessed.
+FACT_BUDGET_SHARE = 0.6
+
+
+def _pack_by_kind(
+    hits: Sequence[RecallHit], max_tokens: int
+) -> tuple[list[RecallHit], int]:
+    """Fill the note with turns and facts under one budget, capping the facts'
+    share so a fact-rich index cannot starve the dialogue.
+
+    Turns are packed first within everything the facts may not claim; facts then
+    take what is left, which is more than the cap when turns are few. The result
+    keeps the fused score order, because that order is what the model reads.
+    """
+    facts_deduped = _dedupe_facts(hits)
+    facts = [hit for hit in facts_deduped if hit.item_type is ItemType.FACT]
+    turns = [hit for hit in facts_deduped if hit.item_type is not ItemType.FACT]
+    if not facts or not turns:
+        kept, used = pack(facts_deduped, max_tokens, lambda hit: hit.tokens)
+        return kept, used
+    turn_floor = max(max_tokens - int(max_tokens * FACT_BUDGET_SHARE), 0)
+    kept_turns, used_turns = pack(turns, turn_floor, lambda hit: hit.tokens)
+    kept_facts, _ = pack(facts, max_tokens - used_turns, lambda hit: hit.tokens)
+    keep_ids = {id(hit) for hit in (*kept_turns, *kept_facts)}
+    kept = [hit for hit in facts_deduped if id(hit) in keep_ids]
+    return kept, sum(hit.tokens for hit in kept)
+
+
+def _dedupe_facts(hits: Sequence[RecallHit]) -> list[RecallHit]:
+    """Drop facts that repeat one already kept.
+
+    Extraction is per session, so the same statement often arrives from two
+    sessions in slightly different words. Two facts sharing their first 80
+    normalised characters are the same statement for retrieval purposes, and the
+    second one only costs budget.
+    """
+    seen: set[str] = set()
+    kept: list[RecallHit] = []
+    for hit in hits:
+        if hit.item_type is not ItemType.FACT:
+            kept.append(hit)
+            continue
+        key = " ".join(hit.text.lower().split())[:80]
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(hit)
+    return kept

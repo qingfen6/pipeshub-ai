@@ -1,3 +1,4 @@
+# pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
 """Turn a session's turns into Hindsight-style facts, in WeftMem's shape.
 
 The vendored extractor answers with Hindsight's `Fact` (narrative text carrying
@@ -13,20 +14,42 @@ fraction of one call per turn.
 
 from __future__ import annotations
 
+import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from app.modules.weftmem.adapters.hindsight_config import HindsightRetainConfig
 from app.modules.weftmem.models import Fact, FactKind, Scope, Turn
-from app.modules.weftmem.vendor.hindsight.retain.fact_extraction import (
-    extract_facts_from_text,
-)
+from app.modules.weftmem.vendor.hindsight.retain import fact_extraction
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from app.modules.weftmem.vendor.hindsight.llm_interface import LLMInterface
+
+#: (facts, token usage per chunk, totals). The vendored module sits outside
+#: pyright's scope (pyproject excludes it), so its signature arrives as
+#: partially unknown; the shape we rely on is stated once, here.
+_Extract = Callable[..., Awaitable[tuple[list[Any], list[tuple[str, int]], Any]]]
+_extract_facts: _Extract = cast("_Extract", fact_extraction.extract_facts_from_text)
+
+
+async def _extract_with_retry(
+    *args: Any, **kwargs: Any  # noqa: ANN401 - mirrors the vendored call
+) -> tuple[list[Any], list[tuple[str, int]], Any]:
+    """One retry, because a malformed JSON answer is a transient model fault.
+
+    Extraction is idempotent, so retrying costs a call and nothing else. A
+    second failure is raised: a session that silently yields no facts looks
+    like a conversation that said nothing memorable.
+    """
+    try:
+        return await _extract_facts(*args, **kwargs)
+    except Exception as exc:
+        sys.stderr.write(f"[weftmem] extraction retry after {exc!r}\n")
+        return await _extract_facts(*args, **kwargs)
 
 __all__ = ["FactExtractor", "render_session"]
 
@@ -49,6 +72,7 @@ class FactExtractor:
         now: datetime | None = None,
     ) -> None:
         self._llm = llm
+        super().__init__()
         self._config = config or HindsightRetainConfig()
         # Injectable only so tests can assert on a stable created_at.
         self._created_at = now or datetime.now(UTC)
@@ -61,7 +85,7 @@ class FactExtractor:
         conversation that said nothing memorable."""
         if not turns:
             return []
-        extracted, _, _ = await extract_facts_from_text(
+        extracted, _, _ = await _extract_with_retry(
             text=render_session(turns),
             event_date=turns[0].occurred_at,
             llm_config=self._llm,
