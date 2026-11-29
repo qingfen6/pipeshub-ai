@@ -10,7 +10,7 @@ one is closed (`superseded_by`, `valid_to`), so the history stays queryable.
 
 from __future__ import annotations
 
-from collections.abc import Mapping  # noqa: TC003 - pydantic resolves it at runtime
+from collections.abc import Mapping, Sequence  # noqa: TC003 - pydantic resolves it at runtime
 from datetime import datetime  # noqa: TC003 - pydantic resolves it at runtime
 from enum import StrEnum
 from types import MappingProxyType
@@ -33,6 +33,7 @@ __all__ = [
     "RecallResult",
     "Role",
     "Scope",
+    "dedupe_hits",
     "Turn",
     "WriteAck",
     "scope_owns",
@@ -212,6 +213,10 @@ class RecallQuery(BaseModel):
     scope: Scope
     depth: Depth = "mid"
     max_tokens: int = Field(default=4096, gt=0)
+    #: Optional ceiling on how many items come back, on top of `max_tokens`.
+    #: The budget bounds the window; this bounds dilution and gives a reranker
+    #: a short list to work with.
+    max_hits: int | None = Field(default=None, gt=0)
     item_types: frozenset[ItemType] = frozenset(ItemType)
     as_of: datetime | None = None
     include_history: bool = False
@@ -238,6 +243,27 @@ class RecallHit(BaseModel):
     # Older versions of a fact, oldest first, when the query asked for them.
     history: tuple[Fact, ...] = ()
     tokens: int = Field(ge=0)
+
+
+def dedupe_hits(hits: Sequence[RecallHit]) -> list[RecallHit]:
+    """Drop repeated items, keeping the first (best-ranked) occurrence.
+
+    Fusion already folds one item coming from several channels, but a caller
+    that also appends conversation context can hand the same turn in twice —
+    and a duplicate is not harmless: it spends the note's token budget on a
+    repeat of words that are already there, which is exactly the budget the
+    next, unseen hit needed. (`item_type`, `item_id`) is the identity, because
+    a turn id and a fact id may be the same string.
+    """
+    seen: set[tuple[ItemType, str]] = set()
+    unique: list[RecallHit] = []
+    for hit in hits:
+        key = (hit.item_type, hit.item_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(hit)
+    return unique
 
 
 class RecallResult(BaseModel):

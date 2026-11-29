@@ -30,7 +30,14 @@ from app.agent_loop_lib.hooks.middleware.builtin.memory_recall import MEMORY_NOT
 from app.modules.weftmem.engine import WeftMemEngine
 from app.modules.weftmem.lexical_index import InMemoryLexicalIndex
 from app.modules.weftmem.memory_store import InMemoryMemoryStore
-from app.modules.weftmem.models import Channel, RecallQuery, Role, Scope, Turn
+from app.modules.weftmem.models import (
+    Channel,
+    RecallQuery,
+    Role,
+    Scope,
+    Turn,
+    dedupe_hits,
+)
 from app.utils.env_utils import env_bool
 from app.utils.streaming import parse_confidence_from_answer
 
@@ -59,9 +66,26 @@ _STORE_KINDS = ("memory", "neo4j")
 _INDEX_KINDS = ("lexical", "qdrant")
 DENSE_COLLECTION = "weftmem_memory"
 
+def _env_int(name: str, default: int) -> int:
+    """A count in tokens, overridable per deployment. A typo keeps the
+    default rather than removing the ceiling."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 #: Most of the window stays for documents and tools; memory is context, not
 #: the answer source. Tuned by the M1 evaluations, not by guesswork later.
-MEMORY_NOTE_MAX_TOKENS = 1_500
+MEMORY_NOTE_MAX_TOKENS = _env_int("PIPESHUB_WEFTMEM_NOTE_TOKENS", 2_000)
+
+#: Optional ceiling on how many hits the note renders. Unset means the token
+#: budget alone decides; a deployment that reranks wants a short list instead.
+RECALL_MAX_HITS: int | None = _env_int("PIPESHUB_WEFTMEM_RECALL_HITS", 0) or None
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -78,8 +102,7 @@ def _env_seconds(name: str, default: float) -> float:
 
 
 #: Recall runs before the answer, so it must not delay the turn.
-RECALL_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_RECALL_TIMEOUT_S", 3.0)
-#: The write runs after the answer is produced, and the first one also loads
+RECALL_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_RECALL_TIMEOUT_S", 3.0)#: The write runs after the answer is produced, and the first one also loads
 #: the embedding model and creates the collections, so 3 s (the M0 in-process
 #: default) is not enough against real stores.
 WRITE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_WRITE_TIMEOUT_S", 20.0)
@@ -328,7 +351,10 @@ def render_note(result: RecallResult) -> str | None:
     if result.evidence_insufficient or not result.hits:
         return None
     lines = [NOTE_HEADER]
-    for hit in result.hits:
+    # Deduped here as well as in fusion: a caller that also passes conversation
+    # context can hand the same turn in twice, and the repeat would eat budget
+    # the next hit needed.
+    for hit in dedupe_hits(result.hits):
         when = hit.occurred_at.date().isoformat() if hit.occurred_at else "undated"
         who = hit.speaker or "unknown"
         lines.append(f"- ({when}, {who}) {hit.text}")
@@ -367,6 +393,9 @@ def weftmem_recall(
                             query=query,
                             scope=scope,
                             max_tokens=MEMORY_NOTE_MAX_TOKENS,
+                            # A count ceiling only when the deployment asks for
+                            # one: by default the token budget decides.
+                            max_hits=RECALL_MAX_HITS,
                         )
                     ),
                     RECALL_TIMEOUT_S,

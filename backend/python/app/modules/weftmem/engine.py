@@ -129,6 +129,13 @@ class WeftMemEngine:
         fused = rrf(rankings)
         hits = await self._materialize(query, fused)
         kept, used = pack(hits, query.max_tokens, lambda h: h.tokens)
+        if query.max_hits is not None and len(kept) > query.max_hits:
+            # A count ceiling on top of the token budget: the budget answers
+            # "how much window", this answers "how many items". Past a point
+            # more hits only dilute attention, and a caller that will rerank
+            # wants a short, deliberate list.
+            kept = kept[: query.max_hits]
+            used = sum(hit.tokens for hit in kept)
         return RecallResult(
             hits=tuple(kept),
             tokens_used=used,
