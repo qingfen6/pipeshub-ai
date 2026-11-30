@@ -258,9 +258,13 @@ class FactConsolidator:
             ],
             tags=[],
         )
-        entities = tuple(
-            {e.strip().casefold(): e.strip() for f in sources for e in f.entities}.values()
-        )
+        # Sources are oldest first, so the first spelling met is the earliest one.
+        spelled: dict[str, str] = {}
+        for f in sources:
+            for e in f.entities:
+                if e.strip():
+                    _ = spelled.setdefault(e.strip().casefold(), e.strip())
+        entities = tuple(spelled.values())
         dates = sorted({f.valid_from.date().isoformat() for f in sources if f.valid_from})
         # The leading words keep the summary from sharing its first 80 characters
         # with a source it quotes, which recall would treat as a duplicate.

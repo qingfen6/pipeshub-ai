@@ -152,9 +152,9 @@ def test_two_repeats_become_one_summary_and_the_originals_stay() -> None:
     summary = summaries[0]
     assert "twice" in summary.text
     assert summary.predicate == AGGREGATE_PREDICATE
-    # Entities merge without duplicating by case; the first spelling is kept.
-    assert {e.casefold() for e in summary.entities} == {"nate", "turtles", "park"}
-    assert len(summary.entities) == 3
+    # Entities merge without duplicating by case, and the earliest source's
+    # spelling wins ("nate"/"Turtles" in the later fact do not replace it).
+    assert summary.entities == ("Nate", "turtles", "park")
     # The window spans every source; the sources' turns are a union in order.
     assert summary.valid_from == WALK_1
     assert summary.valid_to == WALK_2
