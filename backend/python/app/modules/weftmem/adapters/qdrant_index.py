@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from app.services.vector_db.models import FilterValue
 
 __all__ = [
+    "CachingEmbedder",
     "DimensionMismatch",
     "Embedder",
     "QdrantIndexError",
@@ -48,6 +49,48 @@ _STATUS_SUPERSEDED = "superseded"
 # The host reserves this payload path for the organisation, and every delete
 # and payload update must pin it.
 _ORG_FIELD = "metadata.orgId"
+
+
+class CachingEmbedder:
+    """Embeds each question once, however many channels ask.
+
+    A recall asks the dense channel, the temporal arm and the graph arm, and the
+    last two rank from the dense channel too, so one question reaches the
+    embedder three times at once. Upstream shares one semantic candidate pool
+    between its arms for the same reason (`preselected_semantic_seeds`). Here
+    the sharing is at the cheapest place: the embedding, which on a busy CPU is
+    most of a recall.
+
+    Callers share one in-flight call, and the call is shielded: a recall that is
+    cut off by its timeout leaves the embedding to finish, so the next attempt
+    finds it done. A failed call is forgotten, not cached.
+    """
+
+    def __init__(self, inner: Embedder, *, max_entries: int = 64) -> None:
+        super().__init__()
+        self._inner = inner
+        self._max_entries = max_entries
+        self._queries: dict[str, asyncio.Future[list[float]]] = {}
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._inner.aembed_documents(texts)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        shared = self._queries.get(text)
+        if shared is None:
+            shared = asyncio.ensure_future(self._inner.aembed_query(text))
+            self._queries[text] = shared
+            shared.add_done_callback(lambda done: self._settle(text, done))
+            while len(self._queries) > self._max_entries:
+                del self._queries[next(iter(self._queries))]
+        return await asyncio.shield(shared)
+
+    def _settle(self, text: str, done: asyncio.Future[list[float]]) -> None:
+        # Never cache a failure; reading the exception also keeps it from being
+        # logged as unretrieved when every caller has already given up.
+        failed = done.cancelled() or done.exception() is not None
+        if failed and self._queries.get(text) is done:
+            del self._queries[text]
 
 
 class QdrantIndexError(RuntimeError):

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-__all__ = ["HindsightRetainConfig"]
+__all__ = ["HindsightConsolidationConfig", "HindsightRetainConfig"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,3 +65,34 @@ class HindsightRetainConfig:
     entity_labels: list[str] | None = None
     entities_allow_free_form: bool = True
     default_observation_scopes: str | list[str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HindsightConsolidationConfig:
+    """What the observation pass reads, with upstream's defaults.
+
+    Same rule as `HindsightRetainConfig`: each default is copied from upstream's
+    ``DEFAULT_CONSOLIDATION_*`` constants (``hindsight_api/config.py`` at c828c7e)
+    and `tests/unit/modules/weftmem/test_hindsight_config.py` pins them.
+    """
+
+    # Facts per model call (1 = no batching).
+    consolidation_llm_batch_size: int = 8
+    # Outer attempts for one batch's model call, before the batch is bisected.
+    consolidation_max_attempts: int = 3
+    # Most facts one pass reads; the rest wait for the next pass.
+    consolidation_max_memories_per_round: int = 100
+    # Token budget of the recall that finds the observations a fact may touch.
+    consolidation_max_tokens: int = 512
+    # Depth of that recall (low/mid/high).
+    consolidation_recall_budget: str = "low"
+    # Tokens of source facts shown under each observation, and in all.
+    consolidation_source_facts_max_tokens: int = 4096
+    consolidation_source_facts_max_tokens_per_observation: int = 256
+    llm_temperature_consolidation: float = 0.0
+    # A declarative statement of what observations are for. None: upstream's
+    # built-in mission.
+    observations_mission: str | None = None
+    # The zone every time in the prompt is shown in.
+    default_timezone: str = "UTC"
+    llm_output_language: str | None = None

@@ -15,13 +15,15 @@ from app.modules.weftmem.models import (
     FactStatus,
     Scope,
     Turn,
+    entity_expansion,
+    is_unconsolidated,
     scope_owns,
     scope_visible,
 )
 from app.modules.weftmem.ports import OwnershipError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
 
@@ -46,7 +48,10 @@ class _Graph(Protocol):
     """
 
     async def batch_upsert_nodes(
-        self, nodes: list[dict[str, Any]], collection: str, transaction: str | None = None
+        self,
+        nodes: list[dict[str, Any]],
+        collection: str,
+        transaction: str | None = None,
     ) -> bool | None: ...
 
     async def delete_nodes(
@@ -164,7 +169,10 @@ class Neo4jMemoryStore:
                 [
                     _fact_node(
                         new_fact,
-                        predecessor_ids=[old_fact_id, *old_node.get("predecessor_ids", [])],
+                        predecessor_ids=[
+                            old_fact_id,
+                            *old_node.get("predecessor_ids", []),
+                        ],
                     )
                 ],
             )
@@ -174,7 +182,11 @@ class Neo4jMemoryStore:
             # predecessors must survive the rewrite.
             await self._upsert(
                 FACTS,
-                [_fact_node(old, predecessor_ids=list(old_node.get("predecessor_ids", [])))],
+                [
+                    _fact_node(
+                        old, predecessor_ids=list(old_node.get("predecessor_ids", []))
+                    )
+                ],
             )
             raise
 
@@ -186,7 +198,62 @@ class Neo4jMemoryStore:
         # Stored newest-first, returned oldest-first, matching the in-memory store.
         predecessors = list(node.get("predecessor_ids", []))
         earlier = await self._by_ids(FACTS, predecessors)
-        return [_fact_from_node(earlier[pid]) for pid in reversed(predecessors) if pid in earlier]
+        return [
+            _fact_from_node(earlier[pid])
+            for pid in reversed(predecessors)
+            if pid in earlier
+        ]
+
+    async def delete_document(
+        self, scope: Scope, document_id: str, *, keep: Collection[str] = ()
+    ) -> list[str]:
+        rows = await self._owned_rows(FACTS, scope, {"document_id": document_id})
+        doomed = [row["fact_id"] for row in rows if row["fact_id"] not in keep]
+        await self._delete(FACTS, doomed)
+        return doomed
+
+    async def delete_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[str]:
+        wanted = list(dict.fromkeys(fact_ids))
+        found = await self._by_ids(FACTS, wanted)
+        doomed = [
+            fact_id
+            for fact_id in wanted
+            if fact_id in found and scope_owns(scope, _scope_of(found[fact_id]))
+        ]
+        await self._delete(FACTS, doomed)
+        return doomed
+
+    async def facts_by_entities(
+        self, scope: Scope, entity_keys: Collection[str], *, per_entity_limit: int
+    ) -> list[Fact]:
+        # Read rules, not delete rules: what the reader may see, in its own
+        # scope and the user's shared memory.
+        try:
+            rows = await self._graph.get_nodes_by_filters(
+                FACTS,
+                {"org_id": scope.org_id, "user_id": scope.user_id},
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            raise GraphStoreError(f"listing {FACTS} failed") from exc
+        visible = (
+            _fact_from_node(row) for row in rows if scope_visible(_scope_of(row), scope)
+        )
+        return entity_expansion(visible, entity_keys, per_entity_limit)
+
+    async def unconsolidated(self, scope: Scope, *, limit: int) -> list[Fact]:
+        rows = await self._owned_rows(FACTS, scope)
+        pending = [f for f in map(_fact_from_node, rows) if is_unconsolidated(f)]
+        pending.sort(key=lambda f: (f.valid_from or f.created_at, f.fact_id))
+        return pending[: max(limit, 0)]
+
+    async def owned(self, scope: Scope) -> tuple[list[Turn], list[Fact]]:
+        turns = await self._owned_rows(TURNS, scope)
+        facts = await self._owned_rows(FACTS, scope)
+        return (
+            [_turn_from_node(row) for row in turns],
+            [_fact_from_node(row) for row in facts],
+        )
 
     async def forget(self, scope: Scope) -> tuple[list[str], list[str]]:
         turn_ids = await self._owned_ids(TURNS, scope, "turn_id")
@@ -195,7 +262,9 @@ class Neo4jMemoryStore:
         await self._delete(FACTS, fact_ids)
         return turn_ids, fact_ids
 
-    async def _by_ids(self, collection: str, ids: list[str]) -> dict[str, dict[str, Any]]:
+    async def _by_ids(
+        self, collection: str, ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
         if not ids:
             return {}
         try:
@@ -206,23 +275,31 @@ class Neo4jMemoryStore:
             raise GraphStoreError(f"reading {collection} failed") from exc
         return {row["id"]: row for row in rows}
 
-    async def _owned_ids(self, collection: str, scope: Scope, id_field: str) -> list[str]:
+    async def _owned_ids(
+        self, collection: str, scope: Scope, id_field: str
+    ) -> list[str]:
+        rows = await self._owned_rows(collection, scope)
+        return [row[id_field] for row in rows]
+
+    async def _owned_rows(
+        self,
+        collection: str,
+        scope: Scope,
+        extra: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         # agent_id=None owns every agent of the user, so it cannot be an
         # equality filter; the agent case can, and must, be filtered in the store.
         filters: dict[str, Any] = {"org_id": scope.org_id, "user_id": scope.user_id}
         if scope.agent_id is not None:
             filters["agent_id"] = scope.agent_id
+        filters.update(extra or {})
         try:
             rows = await self._graph.get_nodes_by_filters(
                 collection, filters, raise_on_error=True
             )
         except Exception as exc:
             raise GraphStoreError(f"listing {collection} failed") from exc
-        return [
-            row[id_field]
-            for row in rows
-            if scope_owns(scope, _scope_of(row))
-        ]
+        return [row for row in rows if scope_owns(scope, _scope_of(row))]
 
     async def _upsert(self, collection: str, nodes: list[dict[str, Any]]) -> None:
         if not nodes:
@@ -247,7 +324,11 @@ class Neo4jMemoryStore:
 
 def _scope_of(node: dict[str, Any]) -> Scope:
     return Scope.model_validate(
-        {"org_id": node["org_id"], "user_id": node["user_id"], "agent_id": node.get("agent_id")}
+        {
+            "org_id": node["org_id"],
+            "user_id": node["user_id"],
+            "agent_id": node.get("agent_id"),
+        }
     )
 
 
@@ -262,7 +343,11 @@ def _fact_from_node(node: dict[str, Any]) -> Fact:
 
 def _scope_fields(scope: Scope) -> dict[str, Any]:
     # Stored flat: the provider's equality filters cannot see inside a nested object.
-    return {"org_id": scope.org_id, "user_id": scope.user_id, "agent_id": scope.agent_id}
+    return {
+        "org_id": scope.org_id,
+        "user_id": scope.user_id,
+        "agent_id": scope.agent_id,
+    }
 
 
 def _stamp(moment: object) -> str | None:
@@ -308,6 +393,12 @@ def _fact_node(fact: Fact, predecessor_ids: list[str] | None = None) -> dict[str
         "episode_id": fact.episode_id,
         "source_turn_ids": list(fact.source_turn_ids),
         "suspicious": fact.suspicious,
+        "document_id": fact.document_id,
+        "chunk_index": fact.chunk_index,
+        "mentioned_at": _stamp(fact.mentioned_at),
+        "caused_by": list(fact.caused_by),
+        "source_fact_ids": list(fact.source_fact_ids),
+        "consolidated_at": _stamp(fact.consolidated_at),
         "predecessor_ids": [] if predecessor_ids is None else predecessor_ids,
     }
 

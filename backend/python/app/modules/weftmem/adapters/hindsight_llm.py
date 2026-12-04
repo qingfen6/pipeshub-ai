@@ -5,14 +5,12 @@ Hindsight's extraction code expects a few helpers that live in its
 provider SDKs (Nous, xAI OAuth, ChatGPT, Vertex, LiteLLM…). We do not want that
 dependency, so this module carries only what extraction actually imports:
 
-* ``sanitize_text`` / ``sanitize_llm_output`` and ``reask_messages`` are copied
-  verbatim from Hindsight's ``engine/llm_wrapper.py`` (MIT — see the NOTICE in
-  ``vendor/hindsight``), so their behaviour is the behaviour the extraction code
-  was written against.
-* ``parse_llm_json`` is our own, standard-library only. Upstream reaches for
-  ``json_repair`` to salvage broken JSON; we ask the model for a JSON object
-  instead and re-ask when it is unusable (``reask_messages`` above), which keeps
-  a repair dependency out of the host. The deviation is deliberate and small.
+* ``sanitize_text`` / ``sanitize_llm_output`` / ``sanitize_value``, ``parse_llm_json``
+  and ``reask_messages`` are Hindsight's own, cut verbatim from
+  ``engine/llm_wrapper.py`` into ``vendor/hindsight/llm_wrapper.py`` (MIT - see
+  the NOTICE there) and re-exported from here, so the extraction code gets the
+  behaviour it was written against. ``parse_llm_json`` repairs broken JSON with
+  ``json_repair``, which PipesHub already depends on.
 * ``AnyLLMProvider`` stands in for upstream's Union of three provider classes:
   in WeftMem there is exactly one implementation, ours.
 * ``count_tokens`` / ``truncate_to_tokens`` replace upstream's ``token_encoding``
@@ -28,8 +26,6 @@ here, and that single import line is the only change made to it.
 from __future__ import annotations
 
 import asyncio
-import json
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast, override
 
@@ -38,6 +34,13 @@ import httpx
 from app.modules.weftmem.vendor.hindsight.llm_interface import (
     LLMInterface,
     OutputTooLongError,
+)
+from app.modules.weftmem.vendor.hindsight.llm_wrapper import (
+    parse_llm_json,
+    reask_messages,
+    sanitize_llm_output,
+    sanitize_text,
+    sanitize_value,
 )
 from app.modules.weftmem.vendor.hindsight.response_models import (
     LLMCallResult,
@@ -66,96 +69,6 @@ __all__ = [
 _CALL_TIMEOUT_S = 120.0
 _RETRYABLE_STATUS = frozenset({408, 409, 429, 500, 502, 503, 504})
 _BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 16.0)
-
-# --- copied verbatim from Hindsight engine/llm_wrapper.py -------------------
-_UNSAFE_TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
-
-
-def sanitize_text(text: str | None) -> str | None:
-    """Drop characters that break JSON parsing and UTF-8 encoding downstream.
-
-    Tab, newline and carriage return are kept: they are valid in both text and
-    JSON, and a model's line breaks carry meaning.
-    """
-    if text is None:
-        return None
-    if not text:
-        return text
-    return _UNSAFE_TEXT_RE.sub("", text)
-
-
-sanitize_llm_output = sanitize_text
-
-
-def reask_messages(
-    messages: list[dict[str, Any]], reply: Any, correction: str  # noqa: ANN401
-) -> list[dict[str, Any]]:
-    """The request again, plus the refused reply and what was wrong with it.
-
-    At a fixed low temperature an identical prompt returns the identical bad
-    reply, so a re-ask has to change the input; appending (never rewriting)
-    keeps the original request a byte-identical prefix for prompt caching.
-    """
-    if hasattr(reply, "model_dump_json"):
-        text = reply.model_dump_json()
-    elif isinstance(reply, (dict, list)):
-        text = json.dumps(reply, ensure_ascii=False, default=str)
-    else:
-        text = "" if reply is None else str(reply)
-    return [
-        *messages,
-        {"role": "assistant", "content": text},
-        {"role": "user", "content": correction},
-    ]
-
-
-# ---------------------------------------------------------------------------
-
-
-def parse_llm_json(raw: str) -> Any:  # noqa: ANN401 - the parsed shape is the caller's
-    """Parse the JSON an LLM returned, tolerating the usual wrapping.
-
-    Strips a markdown fence and one trailing-comma repair; anything worse is a
-    genuine re-ask, not something to guess at. Everything that survives is
-    scrubbed with ``sanitize_text`` because decoding is where a lone surrogate
-    appears (a model writing ``"\\ud83d"`` only becomes unencodable after
-    ``json.loads``).
-    """
-    text = raw.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-        if text.endswith("```"):
-            text = text[: -len("```")]
-        text = text.strip()
-    try:
-        parsed: Any = json.loads(text)
-    except json.JSONDecodeError:
-        repaired = re.sub(r",\s*([}\]])", r"\1", text)
-        parsed = json.loads(repaired)
-    return sanitize_value(parsed)
-
-
-def sanitize_value(value: object) -> object:
-    """Scrub every string inside a decoded JSON value.
-
-    Same purpose as upstream's ``sanitize_value``: a surrogate only becomes
-    unencodable after ``json.loads`` turns ``"\\ud83d"`` into one code unit, so
-    the parsed object, not the raw text, is what gets cleaned. Typed as
-    ``object`` because the input is whatever the model wrote.
-    """
-    if isinstance(value, str):
-        return sanitize_text(value)
-    if isinstance(value, dict):
-        mapping = cast("dict[object, object]", value)
-        return {
-            sanitize_text(str(key)) or "": sanitize_value(item)
-            for key, item in mapping.items()
-        }
-    if isinstance(value, list):
-        sequence = cast("list[object]", value)
-        return [sanitize_value(item) for item in sequence]
-    return value
-
 
 #: Upstream's Union of three provider classes; we have exactly one.
 AnyLLMProvider = LLMInterface
@@ -342,7 +255,9 @@ class OpenAICompatLLM(LLMInterface):
                     last_error = f"HTTP {response.status_code}"
                 if attempt + 1 < attempts:
                     await asyncio.sleep(min(initial_backoff * 2**attempt, max_backoff))
-        raise RuntimeError(f"chat completion gave up after {attempts} attempts: {last_error}")
+        raise RuntimeError(
+            f"chat completion gave up after {attempts} attempts: {last_error}"
+        )
 
 
 def _sanitize_message(message: dict[str, str]) -> dict[str, str]:

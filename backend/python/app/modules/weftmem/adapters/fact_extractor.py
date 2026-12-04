@@ -1,69 +1,65 @@
-# pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
-"""Turn a session's turns into Hindsight-style facts, in WeftMem's shape.
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false
+"""Turn content items into Hindsight-style facts, in WeftMem's shape.
 
-The vendored extractor answers with Hindsight's `Fact` (narrative text carrying
-the Where/When/Involving dimensions inline, plus entities and an event window);
-this adapter maps that onto WeftMem's `Fact`, which also needs a scope, ids,
-source turns and a creation time. Nothing is interpreted: the dimension-bearing
-text is kept verbatim because it is what recall matches and what the note shows.
+The unit is the content item (`RetainItem`, Hindsight's `RetainContent`), and
+the entry point is Hindsight's own `extract_facts_from_contents`: it chunks each
+item at `retain_chunk_size`, shows each chunk its neighbours when
+`retain_chunk_context_tokens` is set, extracts, and then does what a caller
+must not skip -- orders the facts in time, reads dates in the item's zone and
+rejects year-1/9999 placeholders, resolves causal references, tags and scopes.
+This adapter only maps its result onto WeftMem's `Fact`, which also needs a
+scope, ids, source turns and a creation time. Nothing is interpreted: the
+dimension-bearing text is kept verbatim because it is what recall matches and
+what the note shows.
 
-Extraction runs per session, not per turn: a fact usually spans several turns
-("我住在宁波" needs the speaker's introduction), and one call per session costs a
-fraction of one call per turn.
+Failures are not retried here. Upstream retries inside the provider (transport)
+and inside the chunk call (malformed facts) and says a third layer only
+multiplies wasted calls (`fact_extraction.py`, "Adding a third retry layer").
+A failed item raises, because an item that silently yields no facts looks like
+content that said nothing memorable.
 """
 
 from __future__ import annotations
 
-import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
+from app.modules.weftmem.adapters.entity_resolution import resolve_entities
 from app.modules.weftmem.adapters.hindsight_config import HindsightRetainConfig
-from app.modules.weftmem.models import Fact, FactKind, Scope, Turn
+from app.modules.weftmem.models import Fact, FactKind, RetainItem, Scope
 from app.modules.weftmem.vendor.hindsight.retain import fact_extraction
+from app.modules.weftmem.vendor.hindsight.retain.types import (
+    ExtractedFact,
+    ExtractionResult,
+    RetainContent,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from app.modules.weftmem.vendor.hindsight.llm_interface import LLMInterface
 
-#: (facts, token usage per chunk, totals). The vendored module sits outside
-#: pyright's scope (pyproject excludes it), so its signature arrives as
-#: partially unknown; the shape we rely on is stated once, here.
-_Extract = Callable[..., Awaitable[tuple[list[Any], list[tuple[str, int]], Any]]]
-_extract_facts: _Extract = cast("_Extract", fact_extraction.extract_facts_from_text)
+__all__ = ["FactExtractor"]
 
+#: The vendored module sits outside pyright's scope (pyproject excludes it), so
+#: its signature arrives partially unknown; the shape we rely on is stated once,
+#: here: (contents, llm, config) -> ExtractionResult.
+_Extract = Callable[..., Awaitable[ExtractionResult]]
+_extract_facts_from_contents: _Extract = cast(
+    "_Extract", fact_extraction.extract_facts_from_contents
+)
 
-async def _extract_with_retry(
-    *args: Any, **kwargs: Any  # noqa: ANN401 - mirrors the vendored call
-) -> tuple[list[Any], list[tuple[str, int]], Any]:
-    """One retry, because a malformed JSON answer is a transient model fault.
-
-    Extraction is idempotent, so retrying costs a call and nothing else. A
-    second failure is raised: a session that silently yields no facts looks
-    like a conversation that said nothing memorable.
-    """
-    try:
-        return await _extract_facts(*args, **kwargs)
-    except Exception as exc:
-        sys.stderr.write(f"[weftmem] extraction retry after {exc!r}\n")
-        return await _extract_facts(*args, **kwargs)
-
-__all__ = ["FactExtractor", "render_session"]
-
-# A fixed namespace keeps fact ids stable across re-ingestion of the same text,
-# so re-running an evaluation replaces facts instead of duplicating them.
+# A fixed namespace keeps fact ids a pure function of where a fact was read
+# (document, chunk, position), so re-extracting the same document with the
+# same answer replaces its facts instead of duplicating them.
 _FACT_NAMESPACE = uuid.UUID("6f9a1d4e-2b3c-5d7e-8f90-1a2b3c4d5e6f")
 
 
-def render_session(turns: Sequence[Turn]) -> str:
-    """One session as the extractor should read it: speaker-labelled lines."""
-    return "\n".join(f"{turn.speaker}: {turn.text}" for turn in turns)
-
-
 class FactExtractor:
+    """`ports.Extractor` over Hindsight's vendored fact extraction."""
+
     def __init__(
         self,
         llm: LLMInterface,
@@ -71,70 +67,127 @@ class FactExtractor:
         *,
         now: datetime | None = None,
     ) -> None:
-        self._llm = llm
         super().__init__()
+        self._llm = llm
         self._config = config or HindsightRetainConfig()
         # Injectable only so tests can assert on a stable created_at.
         self._created_at = now or datetime.now(UTC)
 
-    async def extract_session(
-        self, scope: Scope, turns: Sequence[Turn]
-    ) -> list[Fact]:
-        """Extract facts from one session. An empty session yields no facts; a
-        failed call raises, because a silently empty session would look like a
-        conversation that said nothing memorable."""
-        if not turns:
+    async def extract(self, scope: Scope, items: Sequence[RetainItem]) -> list[Fact]:
+        if not items:
             return []
-        extracted, _, _ = await _extract_with_retry(
-            text=render_session(turns),
-            event_date=turns[0].occurred_at,
-            llm_config=self._llm,
-            config=self._config,
-            context="",
-        )
-        source_ids = tuple(turn.turn_id for turn in turns)
-        return [
-            self._to_fact(scope, item, source_ids)
-            for item in extracted
-            if item.fact.strip()
-        ]
+        contents = [_retain_content(item, self._created_at) for item in items]
+        result = await _extract_facts_from_contents(contents, self._llm, self._config)
+        return self._to_facts(scope, items, result)
 
-    def _to_fact(
-        self, scope: Scope, item: object, source_ids: tuple[str, ...]
-    ) -> Fact:
-        # Hindsight's Fact is a dataclass from vendored code, so its fields are
-        # read by name rather than typed here: coupling the type would drag the
-        # whole vendored extraction package into this module's annotations.
-        text = str(getattr(item, "fact"))
-        occurred_start = getattr(item, "occurred_start", None)
-        occurred_end = getattr(item, "occurred_end", None)
-        entities = tuple(str(e) for e in (getattr(item, "entities", None) or ()))
-        kind = (
+    def _to_facts(
+        self, scope: Scope, items: Sequence[RetainItem], result: ExtractionResult
+    ) -> list[Fact]:
+        # Upstream numbers chunks across the whole batch; a fact's id must not
+        # depend on what else was in the batch, so chunks are renumbered within
+        # their own item.
+        first_chunk: dict[int, int] = {}
+        for chunk in result.chunks:
+            current = first_chunk.get(chunk.content_index)
+            if current is None or chunk.chunk_index < current:
+                first_chunk[chunk.content_index] = chunk.chunk_index
+        placed: list[tuple[str, int]] = []
+        seen_in_chunk: dict[int, int] = {}
+        for extracted in result.facts:
+            ordinal = seen_in_chunk.get(extracted.chunk_index, 0)
+            seen_in_chunk[extracted.chunk_index] = ordinal + 1
+            local_chunk = extracted.chunk_index - first_chunk.get(
+                extracted.content_index, extracted.chunk_index
+            )
+            document_id = items[extracted.content_index].document_id
+            placed.append(
+                (_fact_id(scope, document_id, local_chunk, ordinal), local_chunk)
+            )
+
+        # Intake and in-batch merge, as upstream's retain does before a name
+        # becomes an entity.
+        entities = resolve_entities([e.entities for e in result.facts])
+        facts: list[Fact] = []
+        kept = {index for index, e in enumerate(result.facts) if e.fact_text.strip()}
+        for index, extracted in enumerate(result.facts):
+            if index not in kept:
+                continue
+            item = items[extracted.content_index]
+            fact_id, local_chunk = placed[index]
+            facts.append(
+                _fact(
+                    scope,
+                    item,
+                    extracted,
+                    fact_id=fact_id,
+                    entities=entities[index],
+                    chunk_index=local_chunk,
+                    caused_by=tuple(
+                        placed[r.target_fact_index][0]
+                        for r in extracted.causal_relations
+                        # A relation into a dropped fact points at nothing.
+                        if r.target_fact_index in kept
+                    ),
+                    created_at=self._created_at,
+                )
+            )
+        return facts
+
+
+def _retain_content(item: RetainItem, now: datetime) -> RetainContent:
+    """The item as upstream's `_build_contents` would build it: an item with no
+    date is read as happening now, and says so."""
+    return RetainContent(
+        content=item.content,
+        context=item.context,
+        event_date=item.event_date or now,
+        event_date_defaulted=item.event_date is None,
+        metadata=dict(item.metadata),
+        context_before=item.context_before,
+        context_after=item.context_after,
+    )
+
+
+def _fact_id(scope: Scope, document_id: str, chunk_index: int, ordinal: int) -> str:
+    owner = f"{scope.org_id}/{scope.user_id}/{scope.agent_id}"
+    return str(
+        uuid.uuid5(_FACT_NAMESPACE, f"{owner}/{document_id}/{chunk_index}/{ordinal}")
+    )
+
+
+def _fact(
+    scope: Scope,
+    item: RetainItem,
+    extracted: ExtractedFact,
+    *,
+    fact_id: str,
+    entities: tuple[str, ...],
+    chunk_index: int,
+    caused_by: tuple[str, ...],
+    created_at: datetime,
+) -> Fact:
+    valid_from = extracted.occurred_start
+    valid_to = extracted.occurred_end
+    if valid_from is not None and valid_to is not None and valid_to < valid_from:
+        # A model's reversed range is an unknown end, not a reason to lose the
+        # fact: `Fact` refuses a window that closes before it opens.
+        valid_to = None
+    return Fact(
+        fact_id=fact_id,
+        scope=scope,
+        kind=(
             FactKind.EXPERIENCE
-            if str(getattr(item, "fact_type", "world")) == "experience"
+            if extracted.fact_type == "experience"
             else FactKind.WORLD
-        )
-        return Fact(
-            fact_id=str(uuid.uuid5(_FACT_NAMESPACE, f"{scope.org_id}/{scope.user_id}/{scope.agent_id}/{text}")),
-            scope=scope,
-            kind=kind,
-            text=text,
-            entities=entities,
-            valid_from=_parse(occurred_start),
-            valid_to=_parse(occurred_end),
-            created_at=self._created_at,
-            source_turn_ids=source_ids,
-        )
-
-
-def _parse(value: object) -> datetime | None:
-    """The extractor returns ISO date strings (sometimes bare dates)."""
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
-    if isinstance(value, str) and value:
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-    return None
+        ),
+        text=extracted.fact_text,
+        entities=entities,
+        valid_from=valid_from,
+        valid_to=valid_to,
+        created_at=created_at,
+        source_turn_ids=item.source_turn_ids,
+        document_id=item.document_id,
+        chunk_index=chunk_index,
+        mentioned_at=extracted.mentioned_at,
+        caused_by=caused_by,
+    )
