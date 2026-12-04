@@ -21,19 +21,23 @@ things from data already in memory:
 Not copied because they need the database, the metrics collector or a
 provider SDK: ``_consolidate_batch_with_llm`` (it mixes prompt assembly with
 metrics and the retry ladder, so the caller in
-``weftmem/adapters/consolidator.py`` assembles the prompt from ``prompts.py``
-itself), the dedup/fold/apply/delete paths, scope-limit and strategy parsing,
-recall of existing observations, and the batch-failure classifier.
+``weftmem/adapters/observation_consolidator.py`` assembles the prompt from
+``prompts.py`` itself), the dedup/fold/apply/delete paths, scope-limit and
+strategy parsing, and recall of existing observations. The helpers that the
+adapter's prompt assembly and retry ladder need are appended at the end of this
+file (see the NOTICE, "Observation pass").
 
 Its imports differ from upstream; each change is listed in the NOTICE at the
 vendor root.
 """
 
+import json
 import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
+from enum import StrEnum
 from typing import Any
 
 from pydantic import (
@@ -50,6 +54,7 @@ from app.modules.weftmem.adapters.hindsight_llm import (
     sanitize_llm_output,
 )
 
+from ..llm_interface import OutputTooLongError, ProviderRateLimitResetError
 from ..stored_dates import finite_utc
 
 logger = logging.getLogger(__name__)
@@ -505,3 +510,178 @@ async def _call_with_one_reask(
         )
         messages = reask_messages(call_kwargs["messages"], first, correction)
         return (await llm_config.call(**call_kwargs | {"messages": messages})).content
+
+
+# --- D2b: what the observation pass needs beyond the decision code --------
+# Cut from upstream engine/consolidation/consolidator.py (c828c7e) by line range;
+# every segment keeps its upstream text.
+
+def _latest_time(*values: "datetime | str | None") -> "datetime | None":
+    """When something was last true: the latest of its ``mentioned_at`` and ``occurred_*``.
+
+    ``mentioned_at`` alone is not enough: a message sent on 07-10 in a session that started on
+    07-01 keeps the session's 07-01 as ``mentioned_at`` and its own time only in ``occurred_*``
+    (#2550). ``max`` over every time the row carries covers both.
+    """
+    times = [t for t in (_as_dt(v) for v in values) if t is not None]
+    return max(times) if times else None
+
+
+def _merge_min(a: "datetime | str | None", b: "datetime | str | None") -> "datetime | None":
+    """SQL ``LEAST(a, COALESCE(b, a))`` in Python: the earlier of two times, ignoring None."""
+    a, b = _as_dt(a), _as_dt(b)
+    return a if b is None else b if a is None else min(a, b)
+
+
+def _merge_max(a: "datetime | str | None", b: "datetime | str | None") -> "datetime | None":
+    """SQL ``GREATEST(a, COALESCE(b, a))`` in Python: the later of two times, ignoring None."""
+    a, b = _as_dt(a), _as_dt(b)
+    return a if b is None else b if a is None else max(a, b)
+
+
+#: How many of each fact's top-ranked observations its prompt line names.
+_CLOSEST_SHOWN = 3
+
+
+def _build_observations_for_llm(
+    observations: "list[MemoryFact]",
+    source_facts: "dict[str, MemoryFact]",
+    newest_input_fact: "datetime | None" = None,
+    tz: tzinfo = timezone.utc,
+) -> list[dict[str, Any]]:
+    """Serialize MemoryFact observations into dicts for the consolidation LLM prompt.
+
+    An observation last true after every input fact gets ``newer_than_input_facts: true``: the batch
+    is then older news for it, and the prompt's TIME section says it keeps its current value. The
+    model is told the comparison instead of making it: gemini-3.1-flash-lite read 09:48 as later than
+    10:48, or let a fact worded "was updated" win over the times it had just compared (#5938).
+    """
+    obs_list = []
+    for obs in observations:
+        # Rows written before #4799 may repeat an id thousands of times; show each source once.
+        unique_ids = list(dict.fromkeys(obs.source_fact_ids or []))
+        obs_data: dict[str, Any] = {
+            "id": obs.id,
+            "text": obs.text,
+            "proof_count": len(unique_ids) or 1,
+        }
+        for key in ("occurred_start", "occurred_end", "mentioned_at"):
+            if shown := _prompt_time(getattr(obs, key), tz):
+                obs_data[key] = shown
+        obs_time = _latest_time(obs.occurred_start, obs.occurred_end, obs.mentioned_at)
+        if newest_input_fact and obs_time and obs_time > newest_input_fact:
+            obs_data["newer_than_input_facts"] = True
+        source_memories = []
+        for sid in unique_ids:
+            sf = source_facts.get(sid)
+            if sf is None:
+                continue
+            # No ``context``: in a bank whose documents share one retain context it repeated the
+            # same sentence on every source memory, ~11% of the prompt, and the observation's own
+            # text already says what the fact means (#5996). The new facts carry none either.
+            sf_data: dict[str, Any] = {"text": sf.text}
+            for key in ("occurred_start", "occurred_end", "mentioned_at"):
+                if shown := _prompt_time(getattr(sf, key), tz):
+                    sf_data[key] = shown
+            source_memories.append(sf_data)
+        if source_memories:
+            obs_data["source_memories"] = source_memories
+        obs_list.append(obs_data)
+    return obs_list
+
+
+# Backoff for the OUTER batch retry ladder (the provider runs its own, independently).
+# Deliberately short: it only has to ride out a blip, and the caller's adaptive
+# bisection is the real recovery path for anything longer-lived.
+_OUTER_RETRY_INITIAL_BACKOFF = 1.0
+_OUTER_RETRY_MAX_BACKOFF = 8.0
+
+
+class _BatchFailureClass(StrEnum):
+    """How the batch retry loop must treat an exception from the LLM call."""
+
+    PROPAGATE = "propagate"
+    """Not a batch failure at all — re-raise so the caller's handler sees it."""
+
+    FAIL_FAST = "fail_fast"
+    """A re-send of the identical payload cannot help; fail the batch immediately."""
+
+    RETRY = "retry"
+    """Transport-shaped; an unchanged re-send may well succeed."""
+
+
+def _classify_batch_failure(exc: Exception) -> _BatchFailureClass:
+    """Decide how ``_consolidate_batch_with_llm`` should react to ``exc``.
+
+    Before #3684 the loop caught bare ``Exception`` and retried everything on one
+    ladder, on top of the provider's own. Three problems, in descending severity:
+
+    1. ``ProviderRateLimitResetError`` is a *control signal*, not a failure: the
+       provider told us when quota reopens, and ``execute_task`` turns it into a
+       ``DeferOperation`` that reschedules the job for exactly then. Catching it
+       here meant the defer never fired — the batch was reported failed, adaptive
+       bisection re-hit the same quota wall on every sub-batch, and each memory
+       ended up stamped ``consolidation_failed_at``. That flag is the exclusion
+       predicate for pending consolidation and is cleared only by an explicit
+       bank-wide reset, so a *transient* quota exhaustion permanently orphaned
+       those facts. ``fact_extraction`` re-raises it for the same reason.
+    2. A 401/403 is a permanent server misconfiguration. Same shape as (1): every
+       memory in the bank would be marked failed because a key was wrong.
+    3. Malformed or schema-invalid output is input-shaped. Consolidation pins
+       ``llm_temperature_consolidation`` (0.0 by default) and this loop rebuilds a
+       byte-identical payload, so a re-send asks a greedy decoder the same question
+       and gets the same answer — the reporter measured twelve failures at the same
+       character offset. Retrying still costs a full generation, and for a JSON
+       parse error that is on top of the four the provider already burned. A
+       schema-invalid reply has also already had its one re-ask with the errors
+       (``_call_with_one_reask``), which does vary the input; failing that too, it lands here.
+
+    ``FAIL_FAST`` is not "give up": the batch is still reported failed, so the
+    caller's adaptive bisection halves it and tries again. That path *does* vary
+    the input, which is what an input-shaped failure needs. It is the identical
+    re-send at the same batch size that has nothing to offer.
+    """
+    if isinstance(exc, ProviderRateLimitResetError):
+        return _BatchFailureClass.PROPAGATE
+    # Duck-typed rather than importing a provider SDK's error class: every SDK we
+    # front (openai, anthropic) exposes the HTTP status this way.
+    if getattr(exc, "status_code", None) in (401, 403):
+        return _BatchFailureClass.PROPAGATE
+    if isinstance(exc, json.JSONDecodeError | ValidationError | OutputTooLongError):
+        return _BatchFailureClass.FAIL_FAST
+    # Providers that surface an empty/unusable body flag their own retryability.
+    if getattr(exc, "retryable", None) is False:
+        return _BatchFailureClass.FAIL_FAST
+    return _BatchFailureClass.RETRY
+
+
+def _norm_obs_text(text: str) -> str:
+    """Whitespace-normalised observation text for exact-duplicate matching.
+
+    Collapses runs of whitespace only; case is preserved. The reconciliation guard
+    drops a CREATE on the premise that an exact-text match loses no information — but
+    case-folding would also drop a create differing only in case (e.g. "TLS" vs "tls"),
+    which *does* lose information, so we match case-sensitively.
+    """
+    return " ".join((text or "").split()).strip()
+
+
+def _duplicate_create_target(
+    create_text: str,
+    shown_obs_by_text: "dict[str, MemoryFact]",
+    update_texts: set[str],
+) -> str | None:
+    """Return a human label for what ``create_text`` duplicates, or None if novel.
+
+    A CREATE is a duplicate when its normalised text matches an observation that was
+    already shown to the LLM, or the text of an UPDATE issued in the same response
+    (the model occasionally UPDATEs the twin to text X and also CREATEs X). Exact-text
+    match means no information is lost by dropping the CREATE.
+    """
+    norm = _norm_obs_text(create_text)
+    matched = shown_obs_by_text.get(norm)
+    if matched is not None:
+        return f"shown observation {str(matched.id)[:8]}"
+    if norm in update_texts:
+        return "an UPDATE in this response"
+    return None

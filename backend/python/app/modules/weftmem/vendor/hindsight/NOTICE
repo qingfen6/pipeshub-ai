@@ -22,6 +22,7 @@ Vendored files (unmodified unless noted)
   stored_dates.py               engine/stored_dates.py
   search/types.py               engine/search/types.py
   search/recall_boost.py        engine/search/recall_boost.py
+  search/fusion.py              engine/search/fusion.py
   llm_interface.py              engine/llm_interface.py
   response_models.py            engine/response_models.py
   structured_output.py          engine/structured_output.py
@@ -36,6 +37,13 @@ Vendored files (unmodified unless noted)
   retain/entity_labels.py       engine/retain/entity_labels.py   (pulled in by retain/types)
   retain/attachment_content.py  engine/retain/attachment_content.py
   prompt_utils.py               engine/prompt_utils.py           (deferred import from extraction)
+  llm_wrapper.py                engine/llm_wrapper.py            (SUBSET: see below)
+  source_facts.py              engine/source_facts.py
+  entity_resolver.py           engine/memories/pg/entity_resolver.py (SUBSET: see below)
+  retain/entity_processing.py  engine/retain/entity_processing.py (SUBSET: see below)
+  query_analyzer.py             engine/query_analyzer.py         (MODIFIED: one import)
+  temporal_language_detection.py engine/temporal_language_detection.py
+  search/temporal_extraction.py engine/search/temporal_extraction.py (MODIFIED: no host config)
   retain/orchestrator.py        engine/retain/orchestrator.py    (SUBSET: see below)
   consolidation/prompts.py      engine/consolidation/prompts.py  (MODIFIED)
   consolidation/consolidator.py engine/consolidation/consolidator.py (SUBSET: see below)
@@ -117,18 +125,86 @@ Consolidation: deliberately not copied
   engine/decision_model.py, engine/memories, engine/db, engine/db_utils,
   engine/task_backend, engine/bank_life, engine/document_history,
   engine/llm_trace, engine/schema: database, host config or hosted services.
-  Their absence is why ``to_actions`` is called with an empty observation pool:
-  WeftMem keeps no observations table, so the only action it reads is
-  ``creates``.
+  Their absence means the observation pass is assembled outside the vendor
+  tree, in ``weftmem/adapters/observation_consolidator.py``, from the pieces
+  below and the engine's own ports.
+
+Observation pass (D2b): what was added to the consolidation subset
+------------------------------------------------------------------
+Appended to ``consolidation/consolidator.py``, cut from upstream c828c7e by
+line range, text unchanged: ``_norm_obs_text``, ``_duplicate_create_target``
+(136-165), ``_latest_time``, ``_merge_min``, ``_merge_max`` (1640-1660),
+``_CLOSEST_SHOWN`` (3624-3625), ``_build_observations_for_llm`` (3816-3860),
+the ``_OUTER_RETRY_*`` backoff constants (3863-3867), ``_BatchFailureClass`` and
+``_classify_batch_failure`` (3870-3925). Three import lines were added at the top
+(``json``, ``StrEnum``, ``OutputTooLongError``/``ProviderRateLimitResetError``
+from the vendored ``llm_interface``). ``source_facts.py`` is byte-identical.
+Still not copied: ``_consolidate_batch_with_llm`` (its prompt assembly is
+reproduced in the adapter, line for line, without the metrics, the prompt cache
+and the triage), ``_process_memory_batch`` and ``_run_consolidation_job`` (the
+flow is the adapter's, against the engine instead of PostgreSQL), the
+``_apply_*`` writers, ``_dedup_adjudicate`` and the second ask for facts a
+response left unaddressed (``_run_consolidation_job``, ~2214-2234).
+
+Entity naming (entity_resolver, retain/entity_processing)
+--------------------------------------------------------
+Both are SUBSETs, cut by line range from c828c7e and otherwise untouched:
+  entity_resolver.py   61-151 and 203-354 of ``memories/pg/entity_resolver.py``:
+      ``_SimilarNamePair``, the thresholds, ``_tokens_match``, ``_numbers_in``,
+      ``_tokens_are_compatible``, ``_PrefixIndexed``,
+      ``_find_intrabatch_similar_pairs``, ``_cluster_new_entity_names``.
+      ``from ...trigram import ...`` is ``from .trigram import ...``.
+      Not copied: the registry itself (candidate lookup through pg_trgm SQL,
+      co-occurrence statistics, the stat flush), which needs the Postgres entity
+      table.
+  retain/entity_processing.py   33-86: ``_normalize_entity_name`` and
+      ``store_entity_names``, the name intake. Not copied: the fact preparation
+      for the SQL resolver.
+``weftmem/adapters/entity_resolution.py`` composes them as upstream's
+``_intrabatch_canonical_map`` does. The graph arm (``adapters/graph_channel.py``)
+ports the semantics of ``memories/pg/link_expansion.py`` with line references.
+
+Temporal arm (query_analyzer, temporal_language_detection, temporal_extraction)
+--------------------------------------------------------------------------------
+These three read the date window out of a recall query. Changes against
+c828c7e:
+  query_analyzer.py   ``from hindsight_api.engine.temporal_periods import (...)``
+      -> ``from .temporal_periods import (...)``, as for the other temporal files.
+  search/temporal_extraction.py   ``from hindsight_api.config import get_config``
+      and the absolute ``query_analyzer`` import are replaced by a relative
+      import, and ``get_default_analyzer`` builds ``create_query_analyzer(
+      DEFAULT_QUERY_ANALYZER, None)`` where upstream reads
+      ``config.query_analyzer``. ``DEFAULT_QUERY_ANALYZER`` is ``"dateparser"``:
+      upstream's default analyzer, ``text2date``, is a package PipesHub does
+      not depend on, and dateparser is upstream's other supported choice and
+      already a PipesHub dependency.
+  temporal_language_detection.py   byte-identical.
+Reachable only by choosing another analyzer, and therefore never imported here:
+``text2date`` (``Text2DateQueryAnalyzer.load``) and ``.local_device`` plus
+``transformers``/``torch`` (``TransformerQueryAnalyzer.load``).
+The selection that uses the window (overlap rule, coverage spread, proximity)
+is not vendored: it is SQL upstream (``memories/pg/recall.py``), and is
+ported, with line references, in ``weftmem/adapters/temporal_channel.py``.
+
+llm_wrapper.py (SUBSET)
+-----------------------
+``llm_wrapper.py`` here holds, cut from upstream ``engine/llm_wrapper.py`` at
+c828c7e by line range (245-345 and 355-497) and otherwise untouched:
+``_UNSAFE_TEXT_RE``, ``sanitize_text``, ``sanitize_llm_output``,
+``sanitize_value``, ``_JSON_CONTROL_ESCAPES``, ``_escape_control_chars_in_json``,
+``parse_llm_json`` and ``reask_messages``. Its imports are upstream's own
+(``json``, ``re``, ``json_repair``, ``pydantic``); ``json_repair`` is already a
+PipesHub dependency. Earlier revisions of the bridge carried a stdlib rewrite of
+``parse_llm_json`` and a simplified ``sanitize_value``/``reask_messages``; they
+were replaced by the upstream text.
 
 Not vendored, replaced by our own code in ``weftmem/adapters/hindsight_llm.py``
 --------------------------------------------------------------------------------
   engine/llm_wrapper.py   a 2,196-line factory over a dozen provider SDKs
-                          (Nous, xAI OAuth, ChatGPT, Vertex, LiteLLM). Only five
-                          helpers were needed; they are copied there verbatim
-                          (``sanitize_text``/``sanitize_llm_output``,
-                          ``sanitize_value``, ``reask_messages``) or reimplemented
-                          with the standard library (``parse_llm_json``).
+                          (Nous, xAI OAuth, ChatGPT, Vertex, LiteLLM). Only the
+                          pure helpers were needed; they live in the SUBSET
+                          ``llm_wrapper.py`` next to this file (see below) and
+                          the bridge re-exports them.
   engine/token_encoding.py  needs the compiled ``toktok`` tokenizer; the bridge
                           supplies a 4-chars-per-token estimate instead, used only
                           to size batching and neighbour windows.
