@@ -14,11 +14,19 @@ from datetime import datetime  # noqa: TC003 - dataclass field type
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
-    from app.modules.weftmem.models import Fact, ItemType, RecallHit, Scope, Turn
+    from app.modules.weftmem.models import (
+        Fact,
+        ItemType,
+        RecallHit,
+        RetainItem,
+        Scope,
+        Turn,
+    )
 
 __all__ = [
+    "Extractor",
     "IndexHit",
     "IndexedItem",
     "MemoryStore",
@@ -66,6 +74,48 @@ class MemoryStore(Protocol):
 
     async def history(self, scope: Scope, fact_id: str) -> list[Fact]:
         """Every earlier version that `fact_id` replaced, oldest first."""
+        ...
+
+    async def delete_document(
+        self, scope: Scope, document_id: str, *, keep: Collection[str] = ()
+    ) -> list[str]:
+        """Delete the facts `scope` owns (`scope_owns`) that were read from
+        `document_id`, except those named in `keep`, and return their ids so
+        the caller can cascade to every index. Turns are the verbatim source
+        and belong to no document, so they stay.
+
+        This is Hindsight's `delete_document` (`memory_engine.py`), which is
+        what its default `update_mode="replace"` runs before writing the new
+        extraction. `keep` lets the caller write first and delete after, so a
+        failed write never leaves a document with nothing."""
+        ...
+
+    async def delete_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[str]:
+        """Delete the named facts `scope` owns (`scope_owns`) and return the ids
+        actually deleted, so the caller can cascade to every index; ids that do
+        not exist or belong to someone else are skipped. Hindsight's
+        `delete_observation`: a retired belief is removed, not versioned."""
+        ...
+
+    async def facts_by_entities(
+        self, scope: Scope, entity_keys: Collection[str], *, per_entity_limit: int
+    ) -> list[Fact]:
+        """Current facts visible to `scope` that mention any of `entity_keys`
+        (`models.entity_key` of a name), newest first, at most
+        `per_entity_limit` per entity: upstream's `link_expansion_per_entity_limit`,
+        which keeps an entity everyone mentions from exploding the expansion.
+        Each fact once, however many of the keys it names."""
+        ...
+
+    async def unconsolidated(self, scope: Scope, *, limit: int) -> list[Fact]:
+        """Up to `limit` facts `scope` owns that consolidation has not read yet:
+        active, not an observation, `consolidated_at` unset. Oldest event time
+        first, so a later fact reads as the change it is."""
+        ...
+
+    async def owned(self, scope: Scope) -> tuple[list[Turn], list[Fact]]:
+        """Every turn and fact `scope` owns (`scope_owns`), for rebuilding an
+        index from the system of record. Order is not specified."""
         ...
 
     async def forget(self, scope: Scope) -> tuple[list[str], list[str]]:
@@ -123,6 +173,20 @@ class SearchIndex(Protocol):
     ) -> list[IndexHit]:
         """Best first. `as_of=None` searches current items only; a moment
         searches items whose event-time window contains it."""
+        ...
+
+
+class Extractor(Protocol):
+    """Reads content items and returns the facts they state.
+
+    The input is the content item, not a conversation: Hindsight's retain takes
+    `RetainContent`s and chunks each one itself, so a caller never decides where
+    a fact boundary falls. A failed extraction raises; returning no facts would
+    look like content that said nothing memorable.
+    """
+
+    async def extract(self, scope: Scope, items: Sequence[RetainItem]) -> list[Fact]:
+        """Facts for `items`, all owned by `scope`."""
         ...
 
 

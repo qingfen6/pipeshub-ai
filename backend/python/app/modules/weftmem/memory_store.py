@@ -10,11 +10,18 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from app.modules.weftmem.models import Fact, FactStatus, scope_owns, scope_visible
+from app.modules.weftmem.models import (
+    Fact,
+    FactStatus,
+    entity_expansion,
+    is_unconsolidated,
+    scope_owns,
+    scope_visible,
+)
 from app.modules.weftmem.ports import OwnershipError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from app.modules.weftmem.models import Scope, Turn
 
@@ -100,6 +107,58 @@ class InMemoryMemoryStore:
             cursor = self._predecessor.get(cursor)
         chain.reverse()
         return chain
+
+    async def delete_document(
+        self, scope: Scope, document_id: str, *, keep: Collection[str] = ()
+    ) -> list[str]:
+        async with self._lock:
+            doomed = [
+                f.fact_id
+                for f in self._facts.values()
+                if f.document_id == document_id
+                and f.fact_id not in keep
+                and scope_owns(scope, f.scope)
+            ]
+            for fact_id in doomed:
+                del self._facts[fact_id]
+                _ = self._predecessor.pop(fact_id, None)
+        return doomed
+
+    async def delete_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[str]:
+        async with self._lock:
+            doomed = [
+                fact_id
+                for fact_id in dict.fromkeys(fact_ids)
+                if (fact := self._facts.get(fact_id)) is not None
+                and scope_owns(scope, fact.scope)
+            ]
+            for fact_id in doomed:
+                del self._facts[fact_id]
+                _ = self._predecessor.pop(fact_id, None)
+        return doomed
+
+    async def facts_by_entities(
+        self, scope: Scope, entity_keys: Collection[str], *, per_entity_limit: int
+    ) -> list[Fact]:
+        return entity_expansion(
+            (f for f in self._facts.values() if scope_visible(f.scope, scope)),
+            entity_keys,
+            per_entity_limit,
+        )
+
+    async def unconsolidated(self, scope: Scope, *, limit: int) -> list[Fact]:
+        pending = [
+            f
+            for f in self._facts.values()
+            if scope_owns(scope, f.scope) and is_unconsolidated(f)
+        ]
+        pending.sort(key=lambda f: (f.valid_from or f.created_at, f.fact_id))
+        return pending[: max(limit, 0)]
+
+    async def owned(self, scope: Scope) -> tuple[list[Turn], list[Fact]]:
+        turns = [t for t in self._turns.values() if scope_owns(scope, t.scope)]
+        facts = [f for f in self._facts.values() if scope_owns(scope, f.scope)]
+        return turns, facts
 
     async def forget(self, scope: Scope) -> tuple[list[str], list[str]]:
         async with self._lock:

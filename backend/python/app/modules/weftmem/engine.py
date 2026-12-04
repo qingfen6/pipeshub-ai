@@ -4,30 +4,40 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from app.modules.weftmem.fusion import pack, rrf
+from app.modules.weftmem.fusion import Fused, interleave, pack, rrf
 from app.modules.weftmem.models import (
     CANDIDATES_PER_CHANNEL,
     Channel,
     Fact,
+    FactStatus,
     ForgetReport,
     ItemType,
+    RebuildReport,
     RecallHit,
     RecallQuery,
     RecallResult,
+    RetainItem,
+    Role,
     Turn,
     WriteAck,
 )
 from app.modules.weftmem.ports import IndexedItem, Reranker
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from datetime import datetime
 
-    from app.modules.weftmem.fusion import Fused
     from app.modules.weftmem.models import Scope
-    from app.modules.weftmem.ports import IndexHit, MemoryStore, SearchIndex
+    from app.modules.weftmem.ports import (
+        Extractor,
+        IndexHit,
+        MemoryStore,
+        SearchIndex,
+    )
 
 __all__ = ["WeftMemEngine", "estimate_tokens"]
 
@@ -58,6 +68,10 @@ FACT_BUDGET_SHARE = 0.6
 #: reranking that many pairs stays well under a second on CPU.
 RERANK_TOP_N = 40
 
+#: Items sent to the indexes per call while rebuilding: a dense channel embeds
+#: each batch, so this bounds memory without making a rebuild chatty.
+REBUILD_BATCH = 256
+
 
 class WeftMemEngine:
     def __init__(
@@ -69,6 +83,7 @@ class WeftMemEngine:
         reranker: Reranker | None = None,
         rerank_top_n: int = RERANK_TOP_N,
         fact_budget_share: float = FACT_BUDGET_SHARE,
+        extractor: Extractor | None = None,
     ) -> None:
         super().__init__()
         if not channels:
@@ -80,6 +95,178 @@ class WeftMemEngine:
         self._reranker = reranker
         self._rerank_top_n = rerank_top_n
         self._fact_budget_share = fact_budget_share
+        # Optional: without one, the engine remembers turns verbatim and
+        # `retain` is unavailable.
+        self._extractor = extractor
+
+    async def retain(
+        self,
+        scope: Scope,
+        items: Sequence[RetainItem],
+        *,
+        extractor: Extractor | None = None,
+    ) -> WriteAck:
+        """Read content items for facts and remember them.
+
+        The entry point Hindsight's `retain_batch` has: items in, facts out.
+        Extraction runs first and may raise; nothing is written until it has
+        succeeded, so a failed call leaves the store as it was.
+        """
+        # The engine is built once per process but a model is chosen per
+        # request, so a caller may bring its own extractor for one call.
+        reader = extractor or self._extractor
+        if reader is None:
+            raise RuntimeError(
+                "no extractor: build the engine with one or pass one to retain"
+            )
+        if not items:
+            return WriteAck(turn_ids=())
+        facts = await reader.extract(scope, items)
+        ack = await self.write_facts(facts)
+        # Replace, not append: Hindsight's default `update_mode` deletes what a
+        # document produced before it stores the new extraction. The new facts
+        # are already written, so a failure above never leaves a document
+        # empty; ids are a function of (document, chunk, position), so facts
+        # that came out the same were overwritten in place and only the ones
+        # that no longer exist are removed.
+        for document_id in dict.fromkeys(item.document_id for item in items):
+            stale = await self._store.delete_document(
+                scope,
+                document_id,
+                keep={f.fact_id for f in facts if f.document_id == document_id},
+            )
+            if stale:
+                outcomes = await asyncio.gather(
+                    *(index.delete(scope, stale) for index in self._channels.values()),
+                    # A stale fact left in an index is unreachable: recall
+                    # materializes from the store and skips what it lacks.
+                    return_exceptions=True,
+                )
+                _ = self._log_index_failures("replace", outcomes)
+        return ack
+
+    async def backfill_turns(
+        self,
+        scope: Scope,
+        turns: Sequence[Turn],
+        *,
+        extractor: Extractor | None = None,
+        context: str = "",
+    ) -> WriteAck:
+        """Extract user-turns that do not yet have facts in this scope.
+
+        Each turn is a stable document of its own, so a rerun only replaces that
+        turn's extraction and cannot erase facts from earlier backfill batches.
+        Stored turns and facts are read through the same scope boundary as recall;
+        turns already cited by any fact version are skipped.
+        """
+        if not turns:
+            return WriteAck(turn_ids=())
+        if any(turn.scope != scope for turn in turns):
+            raise ValueError("all backfill turns must belong to the requested scope")
+        stored_turns, facts = await self._store.owned(scope)
+        stored = {turn.turn_id: turn for turn in stored_turns}
+        represented = {turn_id for fact in facts for turn_id in fact.source_turn_ids}
+        candidates: list[Turn] = []
+        seen: set[str] = set()
+        for turn in turns:
+            if turn.turn_id in seen:
+                continue
+            seen.add(turn.turn_id)
+            persisted = stored.get(turn.turn_id)
+            if persisted is None:
+                continue
+            if persisted != turn:
+                raise ValueError(f"backfill turn {turn.turn_id} differs from stored content")
+            if turn.role is Role.USER and turn.turn_id not in represented:
+                candidates.append(turn)
+        items = [
+            RetainItem(
+                content=f"{turn.speaker}: {turn.text}",
+                document_id=f"backfill:turn:{turn.turn_id}",
+                source_turn_ids=(turn.turn_id,),
+                context=context or f"chat turn from {turn.speaker}",
+                event_date=turn.occurred_at,
+            )
+            for turn in candidates
+            if turn.text.strip()
+        ]
+        if not items:
+            return WriteAck(turn_ids=())
+        ack = await self.retain(scope, items, extractor=extractor)
+        return WriteAck(
+            turn_ids=tuple(turn_id for item in items for turn_id in item.source_turn_ids),
+            fact_ids=ack.fact_ids,
+        )
+
+    async def get_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[Fact]:
+        """Facts and observations visible to `scope`, in request order."""
+        return await self._store.get_facts(scope, fact_ids)
+
+    async def pending_consolidation(self, scope: Scope, *, limit: int) -> list[Fact]:
+        """Facts consolidation has not read yet, oldest event time first."""
+        return await self._store.unconsolidated(scope, limit=limit)
+
+    async def mark_consolidated(
+        self, scope: Scope, facts: Sequence[Fact], at: datetime | None
+    ) -> None:
+        """Record that consolidation has read `facts`, or with `at=None` that it
+        has not: queue them again. The facts' text and index entries are
+        unchanged, so only the store is written."""
+        for fact in facts:
+            if fact.scope != scope:
+                raise ValueError("a fact of another scope cannot be marked")
+            await self._store.put_fact(fact.model_copy(update={"consolidated_at": at}))
+
+    async def replace_fact(
+        self, scope: Scope, old_fact_id: str, new_fact: Fact
+    ) -> None:
+        """Close `old_fact_id` and store `new_fact` as its successor: the store's
+        compare-and-set, then both versions indexed. The old one stays
+        searchable only as a past version, for `as_of` reads."""
+        await self._store.supersede(scope, old_fact_id, new_fact)
+        closed = await self._store.get_facts(scope, [old_fact_id])
+        items = [_fact_item(f) for f in (*closed, new_fact)]
+        outcomes = await asyncio.gather(
+            *(index.upsert(items) for index in self._channels.values()),
+            return_exceptions=True,
+        )
+        _ = self._log_index_failures("replace", outcomes)
+
+    async def delete_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[str]:
+        """Remove facts or observations `scope` owns, from the store and every
+        index. A failing index is logged, not raised: recall materializes from
+        the store, so what an index still holds is unreachable."""
+        deleted = await self._store.delete_facts(scope, fact_ids)
+        if deleted:
+            outcomes = await asyncio.gather(
+                *(index.delete(scope, deleted) for index in self._channels.values()),
+                return_exceptions=True,
+            )
+            _ = self._log_index_failures("delete", outcomes)
+        return deleted
+
+    async def rebuild_index(self, scope: Scope) -> RebuildReport:
+        """Index everything `scope` owns again, from the system of record.
+
+        Indexes are derived data and a failed index write only costs recall
+        (see `write_turns`), so this is what makes that bargain safe: after a
+        model change or an outage the store is read and every channel is
+        brought back in line. Unlike a write, a failure here is raised, because
+        a rebuild that did not finish has not happened.
+        """
+        turns, facts = await self._store.owned(scope)
+        items = [*(_turn_item(t) for t in turns), *(_fact_item(f) for f in facts)]
+        for start in range(0, len(items), REBUILD_BATCH):
+            batch = items[start : start + REBUILD_BATCH]
+            outcomes = await asyncio.gather(
+                *(index.upsert(batch) for index in self._channels.values()),
+                return_exceptions=True,
+            )
+            failures = self._log_index_failures("rebuild", outcomes)
+            if failures:
+                raise failures[0]
+        return RebuildReport(turns_indexed=len(turns), facts_indexed=len(facts))
 
     async def write_turns(self, turns: Sequence[Turn]) -> WriteAck:
         """Store verbatim turns and make them searchable. One call writes for
@@ -90,16 +277,7 @@ class WeftMemEngine:
         if any(t.scope != turns[0].scope for t in turns):
             raise ValueError("all turns in one write must share a scope")
         await self._store.put_turns(turns)
-        items = [
-            IndexedItem(
-                item_type=ItemType.TURN,
-                item_id=t.turn_id,
-                scope=t.scope,
-                text=t.text,
-                occurred_at=t.occurred_at,
-            )
-            for t in turns
-        ]
+        items = [_turn_item(t) for t in turns]
         outcomes = await asyncio.gather(
             *(index.upsert(items) for index in self._channels.values()),
             # The store is the system of record: once the turn is stored, a
@@ -121,16 +299,7 @@ class WeftMemEngine:
             raise ValueError("all facts in one write must share a scope")
         for fact in facts:
             await self._store.put_fact(fact)
-        items = [
-            IndexedItem(
-                item_type=ItemType.FACT,
-                item_id=f.fact_id,
-                scope=f.scope,
-                text=f.text,
-                occurred_at=f.valid_from,
-            )
-            for f in facts
-        ]
+        items = [_fact_item(f) for f in facts]
         outcomes = await asyncio.gather(
             *(index.upsert(items) for index in self._channels.values()),
             # Same bargain as turns: the store is the system of record, so a
@@ -177,9 +346,18 @@ class WeftMemEngine:
 
     async def recall(self, query: RecallQuery) -> RecallResult:
         rankings = await self._search_channels(query)
-        fused = rrf(rankings, boosts=query.channel_boosts)
+        if query.fusion == "interleave":
+            # Upstream recalls this way, without the cross-encoder, to find
+            # the near-identical twin (an existing observation to update):
+            # the cross-encoder was measured burying it.
+            fused = interleave(rankings)
+        else:
+            fused = rrf(rankings, boosts=query.channel_boosts)
         hits = await self._materialize(query, fused)
-        hits = await self._maybe_rerank(query, hits)
+        if query.prefer_observations:
+            hits = _prefer_observations(hits)
+        if query.fusion == "rrf":
+            hits = await self._maybe_rerank(query, hits)
         kept, used = _pack_by_kind(hits, query.max_tokens, self._fact_budget_share)
         if query.max_hits is not None and len(kept) > query.max_hits:
             # A count ceiling on top of the token budget: the budget answers
@@ -188,12 +366,46 @@ class WeftMemEngine:
             # wants a short, deliberate list.
             kept = kept[: query.max_hits]
             used = sum(hit.tokens for hit in kept)
+        source_turns = (
+            await self._source_turns(query, kept) if query.include_source_turns else []
+        )
         return RecallResult(
             hits=tuple(kept),
             tokens_used=used,
+            source_turns=tuple(source_turns),
             evidence_insufficient=not kept,
             candidates=MappingProxyType({c: len(r) for c, r in rankings.items()}),
         )
+
+    async def _source_turns(
+        self, query: RecallQuery, kept: Sequence[RecallHit]
+    ) -> list[RecallHit]:
+        """The verbatim turns the kept facts and observations were read from, in
+        the order their hits rank, within their own token budget and apart from
+        the hits' (upstream's `include_chunks`, which is likewise independent of
+        `max_tokens`). A turn that is already a hit is not repeated; one too long
+        for the room left is skipped, not the end of the list."""
+        shown = {hit.item_id for hit in kept if hit.item_type is ItemType.TURN}
+        wanted = list(
+            dict.fromkeys(
+                turn_id
+                for hit in kept
+                if hit.item_type is not ItemType.TURN
+                for turn_id in hit.source_turn_ids
+                if turn_id not in shown
+            )
+        )
+        if not wanted or query.max_source_turn_tokens <= 0:
+            return []
+        turns = {t.turn_id: t for t in await self._store.get_turns(query.scope, wanted)}
+        hits = [
+            self._turn_hit(Fused(ItemType.TURN, turn_id, 0.0), turns[turn_id])
+            for turn_id in wanted
+            if turn_id in turns
+            and (query.as_of is None or turns[turn_id].occurred_at <= query.as_of)
+        ]
+        chosen, _ = pack(hits, query.max_source_turn_tokens, lambda hit: hit.tokens)
+        return chosen
 
     async def _maybe_rerank(
         self, query: RecallQuery, hits: list[RecallHit]
@@ -213,20 +425,24 @@ class WeftMemEngine:
             logger.warning("weftmem rerank skipped: %r", exc)
             return hits
 
-    async def _search_channels(        self, query: RecallQuery
+    async def _search_channels(
+        self, query: RecallQuery
     ) -> dict[Channel, list[IndexHit]]:
         limit = CANDIDATES_PER_CHANNEL[query.depth]
         channels = list(self._channels.items())
         results = await asyncio.gather(
             *(
-                index.search(
-                    query.scope,
-                    query.query,
-                    limit=limit,
-                    item_types=query.item_types,
-                    as_of=query.as_of,
+                _timed(
+                    channel,
+                    index.search(
+                        query.scope,
+                        query.query,
+                        limit=limit,
+                        item_types=query.item_types,
+                        as_of=query.as_of,
+                    ),
                 )
-                for _, index in channels
+                for channel, index in channels
             ),
             return_exceptions=True,
         )
@@ -252,7 +468,7 @@ class WeftMemEngine:
         """Load fused ids from the store and drop anything not current at
         `as_of`. The store re-applies the scope rule, so a channel that leaked
         an id from another scope still cannot surface its text."""
-        fact_ids = [f.item_id for f in fused if f.item_type is ItemType.FACT]
+        fact_ids = [f.item_id for f in fused if f.item_type is not ItemType.TURN]
         turn_ids = [f.item_id for f in fused if f.item_type is ItemType.TURN]
         facts_list, turns_list = await asyncio.gather(
             self._store.get_facts(query.scope, fact_ids) if fact_ids else _no_facts(),
@@ -263,7 +479,7 @@ class WeftMemEngine:
 
         hits: list[RecallHit] = []
         for entry in fused:
-            if entry.item_type is ItemType.FACT:
+            if entry.item_type is not ItemType.TURN:
                 fact = facts.get(entry.item_id)
                 if fact is None or not fact.current_at(query.as_of):
                     continue
@@ -289,15 +505,20 @@ class WeftMemEngine:
             self._count_tokens(h.text) for h in history
         )
         return RecallHit(
-            item_type=ItemType.FACT,
+            # A fact, or an observation: whichever channel found it.
+            item_type=entry.item_type,
             item_id=fact.fact_id,
             text=fact.text,
             score=entry.score,
             ranks=MappingProxyType(dict(entry.ranks)),
-            occurred_at=fact.valid_from,
+            # Hindsight's effective instant: when it happened, else when it was
+            # mentioned (`_coalesce_date`). An observation over undated facts
+            # still says when its sources were last spoken.
+            occurred_at=fact.valid_from or fact.mentioned_at,
             speaker=fact.speaker,
             status=fact.status,
             source_turn_ids=fact.source_turn_ids,
+            source_fact_ids=fact.source_fact_ids,
             history=history,
             tokens=tokens,
         )
@@ -316,6 +537,44 @@ class WeftMemEngine:
         )
 
 
+async def _timed[T](channel: Channel, search: Awaitable[T]) -> T:
+    """Log how long one channel took, as it finishes: a recall that is cut off by
+    its caller's timeout still shows which channels were the slow ones."""
+    started = time.perf_counter()
+    try:
+        return await search
+    finally:
+        logger.info(
+            "weftmem channel %s: %.2fs", channel.value, time.perf_counter() - started
+        )
+
+
+def _turn_item(turn: Turn) -> IndexedItem:
+    return IndexedItem(
+        item_type=ItemType.TURN,
+        item_id=turn.turn_id,
+        scope=turn.scope,
+        text=turn.text,
+        occurred_at=turn.occurred_at,
+    )
+
+
+def _fact_item(fact: Fact) -> IndexedItem:
+    return IndexedItem(
+        item_type=fact.item_type,
+        item_id=fact.fact_id,
+        scope=fact.scope,
+        text=fact.text,
+        occurred_at=fact.valid_from,
+        # The window an `as_of` read compares against; without it that read
+        # could not tell a fact that held then from one that did not.
+        valid_from=fact.valid_from,
+        valid_to=fact.valid_to,
+        # A superseded version stays indexed, marked, for as-of recall.
+        current=fact.status in (FactStatus.ACTIVE, FactStatus.CONFLICTED),
+    )
+
+
 async def _no_facts() -> list[Fact]:
     return []
 
@@ -324,6 +583,30 @@ async def _no_turns() -> list[Turn]:
     return []
 
 
+def _is_fact_like(hit: RecallHit) -> bool:
+    """A fact or an observation: dense, self-contained statements, as opposed
+    to the verbatim turns they were read from."""
+    return hit.item_type is not ItemType.TURN
+
+
+def _prefer_observations(hits: list[RecallHit]) -> list[RecallHit]:
+    """Hindsight's `prefer_observations` (`memory_engine.py`, step 4.8): a raw
+    fact that an observation in the result rests on is dropped, because the
+    observation already says it and the room goes to the next-best result.
+    A no-op without both kinds in the result."""
+    covered = {
+        fact_id
+        for hit in hits
+        if hit.item_type is ItemType.OBSERVATION
+        for fact_id in hit.source_fact_ids
+    }
+    if not covered:
+        return hits
+    return [
+        hit
+        for hit in hits
+        if not (hit.item_type is ItemType.FACT and hit.item_id in covered)
+    ]
 
 
 def _pack_by_kind(
@@ -337,8 +620,8 @@ def _pack_by_kind(
     keeps the fused score order, because that order is what the model reads.
     """
     facts_deduped = _dedupe_facts(hits)
-    facts = [hit for hit in facts_deduped if hit.item_type is ItemType.FACT]
-    turns = [hit for hit in facts_deduped if hit.item_type is not ItemType.FACT]
+    facts = [hit for hit in facts_deduped if _is_fact_like(hit)]
+    turns = [hit for hit in facts_deduped if not _is_fact_like(hit)]
     if not facts or not turns:
         kept, used = pack(facts_deduped, max_tokens, lambda hit: hit.tokens)
         return kept, used
@@ -361,7 +644,7 @@ def _dedupe_facts(hits: Sequence[RecallHit]) -> list[RecallHit]:
     seen: set[str] = set()
     kept: list[RecallHit] = []
     for hit in hits:
-        if hit.item_type is not ItemType.FACT:
+        if not _is_fact_like(hit):
             kept.append(hit)
             continue
         key = " ".join(hit.text.lower().split())[:80]
