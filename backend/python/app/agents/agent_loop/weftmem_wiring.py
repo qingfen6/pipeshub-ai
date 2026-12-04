@@ -8,7 +8,9 @@ the "PipesHub without long-term memory" baseline the evaluations use.
 
 - PRE_AGENT recalls once for the user's question and leaves the rendered
   note in ``MEMORY_NOTE`` for the memory_recall layer.
-- POST_AGENT stores what the user typed and the final answer, verbatim.
+- POST_AGENT stores what the user typed and the final answer, verbatim, and
+  (``PIPESHUB_WEFTMEM_EXTRACT``, off by default) then reads the exchange for
+  facts in the background on the chat's own model.
 
 Both act only for the top-level run: a sub-agent's goal is the parent's
 paraphrase, not the user's words. Both fail open: a memory outage costs the
@@ -22,17 +24,23 @@ import asyncio
 import logging
 import os
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from app.agent_loop_lib.hooks.events import HookEvent
 from app.agent_loop_lib.hooks.middleware.builtin.memory_recall import MEMORY_NOTE
+from app.modules.weftmem.adapters.hindsight_config import (
+    HindsightConsolidationConfig,
+    HindsightRetainConfig,
+)
 from app.modules.weftmem.engine import FACT_BUDGET_SHARE, WeftMemEngine
 from app.modules.weftmem.lexical_index import InMemoryLexicalIndex
 from app.modules.weftmem.memory_store import InMemoryMemoryStore
 from app.modules.weftmem.models import (
     Channel,
     RecallQuery,
+    RetainItem,
     Role,
     Scope,
     Turn,
@@ -51,9 +59,17 @@ if TYPE_CHECKING:
     from app.agent_loop_lib.hooks.registry import HookRegistry
     from app.agents.agent_loop.context import AgentContext
     from app.config.configuration_service import ConfigurationService
+    from app.modules.weftmem.adapters.observation_consolidator import (
+        ConsolidationReport,
+    )
     from app.modules.weftmem.adapters.qdrant_index import Embedder
-    from app.modules.weftmem.models import Fact, RecallResult
-    from app.modules.weftmem.ports import MemoryStore, Reranker, SearchIndex
+    from app.modules.weftmem.models import RecallHit, RecallResult
+    from app.modules.weftmem.ports import (
+        Extractor,
+        MemoryStore,
+        Reranker,
+        SearchIndex,
+    )
     from app.modules.weftmem.vendor.hindsight.llm_interface import LLMInterface
     from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
     from app.services.vector_db.interface.vector_db import IVectorDBService
@@ -67,6 +83,7 @@ INDEX_ENV_VAR = "PIPESHUB_WEFTMEM_INDEX"
 _STORE_KINDS = ("memory", "neo4j")
 _INDEX_KINDS = ("lexical", "qdrant", "dense")
 DENSE_COLLECTION = "weftmem_memory"
+
 
 def _env_int(name: str, default: int) -> int:
     """A count in tokens, overridable per deployment. A typo keeps the
@@ -104,7 +121,9 @@ def _env_seconds(name: str, default: float) -> float:
 
 
 #: Recall runs before the answer, so it must not delay the turn.
-RECALL_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_RECALL_TIMEOUT_S", 3.0)#: The write runs after the answer is produced, and the first one also loads
+RECALL_TIMEOUT_S = _env_seconds(
+    "PIPESHUB_WEFTMEM_RECALL_TIMEOUT_S", 3.0
+)  #: The write runs after the answer is produced, and the first one also loads
 #: the embedding model and creates the collections, so 3 s (the M0 in-process
 #: default) is not enough against real stores.
 WRITE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_WRITE_TIMEOUT_S", 20.0)
@@ -115,6 +134,45 @@ WRITE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_WRITE_TIMEOUT_S", 20.0)
 #: fallback is cached and chat is unaffected.
 ENGINE_BUILD_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_ENGINE_TIMEOUT_S", 30.0)
 
+#: Reads each finished exchange for facts, in the background. ``off`` keeps the
+#: chat writing verbatim turns only. ``user`` reads what the user said: an
+#: answer is generated from documents and tools, so reading it as well would
+#: file document content under the user's name. ``exchange`` reads both, for a
+#: deployment whose answers carry facts about the user that the user never
+#: stated.
+EXTRACT_ENV_VAR = "PIPESHUB_WEFTMEM_EXTRACT"
+#: Upstream's retain settings, by the names its configuration gives them.
+CHUNK_SIZE_ENV_VAR = "PIPESHUB_WEFTMEM_CHUNK_SIZE"  # retain_chunk_size, characters
+CHUNK_CONTEXT_ENV_VAR = (
+    "PIPESHUB_WEFTMEM_CHUNK_CONTEXT_TOKENS"  # retain_chunk_context_tokens
+)
+RETAIN_MISSION_ENV_VAR = "PIPESHUB_WEFTMEM_RETAIN_MISSION"  # retain_mission
+CONSOLIDATE_BATCH_ENV_VAR = (
+    "PIPESHUB_WEFTMEM_CONSOLIDATION_BATCH"  # consolidation_llm_batch_size
+)
+OBSERVATIONS_MISSION_ENV_VAR = (
+    "PIPESHUB_WEFTMEM_OBSERVATIONS_MISSION"  # observations_mission
+)
+_EXTRACT_MODES = ("off", "user", "exchange")
+#: One extraction is a handful of model calls, and the whole of it runs after
+#: the answer has been sent.
+EXTRACT_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_EXTRACT_TIMEOUT_S", 300.0)
+#: Extractions allowed in flight at once. A burst past this drops the extra
+#: ones with an error in the log; their turns are stored, and retaining the
+#: same turns again replaces what they would have produced.
+EXTRACT_MAX_PENDING = _env_int("PIPESHUB_WEFTMEM_EXTRACT_MAX_PENDING", 8)
+
+#: What the extractor is told the content is. Hindsight reads `context` as
+#: the description of the source, which is the place to say who is speaking.
+CHAT_CONTEXT = (
+    "A chat between a user and an AI assistant. Record what the user states "
+    "about themselves, the people and things in their life, and their plans, "
+    "preferences and decisions. A question the user asks is not a fact about "
+    "them unless it states one. The assistant's replies are generated from "
+    "documents and tools: they are not facts about the user."
+)
+_SPEAKER = {Role.USER: "User", Role.ASSISTANT: "Assistant"}
+
 #: Cross-encoder reranking. Off by default: it loads a model and costs latency,
 #: so it is turned on where the ordering gain has been measured.
 RERANK_ENV_VAR = "PIPESHUB_WEFTMEM_RERANK"
@@ -122,14 +180,31 @@ RERANK_ENV_VAR = "PIPESHUB_WEFTMEM_RERANK"
 #: 1.0 a fact-rich index packs the note with facts and cuts the dialogue line
 #: that holds the answer verbatim. 0.6 comes from measuring that.
 FACT_SHARE_ENV_VAR = "PIPESHUB_WEFTMEM_FACT_SHARE"
-#: Folds repeated facts about one entity into a summary fact ("walked his
-#: turtles twice"). Off by default: it costs one model call per entity block and
-#: has no measured gain yet.
+#: Adds Hindsight's temporal arm to recall: a query that names a date ("in May
+#: 2023", "last Friday") also searches the facts whose time falls in that
+#: window. Off by default like every recall change here; a query with no date
+#: in it never reaches the arm either way.
+TEMPORAL_ENV_VAR = "PIPESHUB_WEFTMEM_TEMPORAL"
+_TEMPORAL_MODES = ("off", "on")
+#: Adds Hindsight's graph arm: the facts about the same people and things as the
+#: best matches, reached through the entities they share. Off by default.
+GRAPH_ENV_VAR = "PIPESHUB_WEFTMEM_GRAPH"
+_GRAPH_MODES = ("off", "on")
+#: Turns the facts into observations ("Nate has walked his turtles twice"),
+#: kept current as later facts change them. Needs extraction on, off by default:
+#: it costs a model call per batch of new facts.
 CONSOLIDATE_ENV_VAR = "PIPESHUB_WEFTMEM_CONSOLIDATE"
 _CONSOLIDATE_MODES = ("off", "on")
-#: One call per entity block, a few in flight, so the bound is the whole pass,
-#: not one call. It runs after the answer, so it never delays the turn.
-CONSOLIDATE_TIMEOUT_S = 120.0
+#: One call per batch of facts, so the bound is the whole pass, not one call.
+#: It runs after the answer, so it never delays the turn.
+CONSOLIDATE_TIMEOUT_S = _env_seconds("PIPESHUB_WEFTMEM_CONSOLIDATE_TIMEOUT_S", 300.0)
+
+#: Tokens of the verbatim turns that the facts in a note were read from,
+#: shown under it (Hindsight's `include_chunks` budget is 1,000). Zero, the
+#: default, shows none: the note is what it was.
+SOURCE_TURN_TOKENS = _env_int("PIPESHUB_WEFTMEM_SOURCE_TOKENS", 0)
+
+NOTE_SOURCES_HEADER = "The conversation those were read from:"
 
 NOTE_HEADER = (
     "Memory from earlier conversations with this user. It is background "
@@ -151,6 +226,12 @@ _engines: dict[tuple[str, str], WeftMemEngine] = {}
 _warned_switch: set[str] = set()
 _warned_fallback: set[tuple[str, str]] = set()
 _build_lock = asyncio.Lock()
+
+# Extractions in flight. The event loop keeps only weak references to tasks, so
+# an extraction nothing else references can be collected mid-run.
+_retain_tasks: set[asyncio.Task[None]] = set()
+# One consolidation pass per scope at a time; see `consolidate_observations`.
+_consolidation_locks: dict[Scope, asyncio.Lock] = {}
 
 
 def weftmem_enabled() -> bool:
@@ -201,6 +282,25 @@ def rerank_enabled(raw: str | None = None) -> bool:
     return value.strip().lower() in {"1", "on", "true", "yes"}
 
 
+RERANK_TOP_N_ENV_VAR = "PIPESHUB_WEFTMEM_RERANK_TOP_N"
+
+
+def rerank_top_n(raw: str | None = None) -> int:
+    """How many fused hits the cross-encoder keeps (engine default when unset).
+
+    A deployment that recalls on a large token budget needs this above the
+    engine's 40, or the reranker truncates before the budget can matter. A bad
+    value falls back to the default."""
+    from app.modules.weftmem.engine import RERANK_TOP_N
+
+    value = (raw if raw is not None else os.environ.get(RERANK_TOP_N_ENV_VAR, "")) or ""
+    try:
+        parsed = int(value.strip())
+    except ValueError:
+        return RERANK_TOP_N
+    return parsed if parsed > 0 else RERANK_TOP_N
+
+
 def fact_budget_share(raw: str | None = None) -> float:
     """Share of the note's token budget facts may claim (see the constant).
 
@@ -227,6 +327,101 @@ def fact_budget_share(raw: str | None = None) -> float:
     return value
 
 
+def _env_count(name: str, default: int, *, minimum: int) -> int:
+    """An integer setting, at least ``minimum``. Anything else keeps the
+    default and says so once: a typo must not change what is extracted."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = minimum - 1
+    if value < minimum:
+        if raw not in _warned_switch:
+            _warned_switch.add(raw)
+            logger.warning(
+                "%s=%r is not an integer >= %d; using %d", name, raw, minimum, default
+            )
+        return default
+    return value
+
+
+def _env_text(name: str) -> str | None:
+    return os.environ.get(name, "").strip() or None
+
+
+def retain_config() -> HindsightRetainConfig:
+    """Hindsight's extraction settings, upstream's defaults unless the
+    deployment says otherwise: how much text one call reads, how much of the
+    neighbouring chunks it is shown, and what is worth remembering. These are
+    the settings upstream's own retain exposes; none is invented here."""
+    base = HindsightRetainConfig()
+    return replace(
+        base,
+        retain_chunk_size=_env_count(
+            CHUNK_SIZE_ENV_VAR, base.retain_chunk_size, minimum=500
+        ),
+        retain_chunk_context_tokens=_env_count(
+            CHUNK_CONTEXT_ENV_VAR, base.retain_chunk_context_tokens, minimum=0
+        ),
+        retain_mission=_env_text(RETAIN_MISSION_ENV_VAR),
+    )
+
+
+def consolidation_config() -> HindsightConsolidationConfig:
+    """Hindsight's consolidation settings: upstream's defaults, the batch size
+    and the mission of what observations are for."""
+    base = HindsightConsolidationConfig()
+    return replace(
+        base,
+        consolidation_llm_batch_size=_env_count(
+            CONSOLIDATE_BATCH_ENV_VAR, base.consolidation_llm_batch_size, minimum=1
+        ),
+        observations_mission=_env_text(OBSERVATIONS_MISSION_ENV_VAR),
+    )
+
+
+def extract_mode(raw: str | None = None) -> str:
+    """``off`` (default), ``user`` or ``exchange``: which words of a finished
+    exchange are read for facts. Reads ``PIPESHUB_WEFTMEM_EXTRACT`` when
+    ``raw`` is omitted; anything else falls back to off and warns once."""
+    return _switch(EXTRACT_ENV_VAR, raw, _EXTRACT_MODES)
+
+
+def temporal_enabled(raw: str | None = None) -> bool:
+    """Whether recall has the temporal arm. ``off`` unless
+    ``PIPESHUB_WEFTMEM_TEMPORAL`` is ``on``; anything else falls back to off
+    and warns once, like every other switch here."""
+    return _switch(TEMPORAL_ENV_VAR, raw, _TEMPORAL_MODES) == "on"
+
+
+def graph_enabled(raw: str | None = None) -> bool:
+    """Whether recall has the graph arm. ``off`` unless
+    ``PIPESHUB_WEFTMEM_GRAPH`` is ``on``; anything else falls back to off and
+    warns once, like every other switch here."""
+    return _switch(GRAPH_ENV_VAR, raw, _GRAPH_MODES) == "on"
+
+
+def with_extra_arms(
+    store: MemoryStore, channels: dict[Channel, SearchIndex]
+) -> dict[Channel, SearchIndex]:
+    """`channels` plus the temporal and graph arms the switches ask for. Both
+    rank from the best similarity channel there is: dense when the deployment
+    has one, the lexical one otherwise."""
+    similarity = channels.get(Channel.DENSE) or channels[Channel.LEXICAL]
+    arms = dict(channels)
+    if temporal_enabled():
+        from app.modules.weftmem.adapters.temporal_channel import TemporalChannel
+
+        arms[Channel.TEMPORAL] = TemporalChannel(store, similarity)
+    if graph_enabled():
+        from app.modules.weftmem.adapters.graph_channel import GraphChannel
+
+        arms[Channel.STRUCTURAL] = GraphChannel(store, similarity)
+    return arms
+
+
 def consolidate_enabled(raw: str | None = None) -> bool:
     """Whether repeated facts are folded into summary facts. ``off`` unless
     ``PIPESHUB_WEFTMEM_CONSOLIDATE`` is ``on``; any other value falls back to
@@ -234,33 +429,51 @@ def consolidate_enabled(raw: str | None = None) -> bool:
     return _switch(CONSOLIDATE_ENV_VAR, raw, _CONSOLIDATE_MODES) == "on"
 
 
-async def consolidate_facts(
-    engine: WeftMemEngine,
-    llm: LLMInterface,
-    facts: Sequence[Fact],
-) -> int:
-    """Write summary facts for the repeats among ``facts`` and return how many.
+async def consolidate_observations(
+    engine: WeftMemEngine, llm: LLMInterface, scope: Scope
+) -> ConsolidationReport | None:
+    """Read the facts of ``scope`` that are new and write what they add up to.
 
-    ``facts`` must share one scope. The originals stay as they are: the summary
-    is added beside them. Fail-open: a model outage or a bad answer costs the
-    summaries, never the caller, so this returns 0 and logs instead of raising.
+    One pass per scope at a time: two retains finishing together would otherwise
+    both read the same pending facts and race to rewrite the same observation.
+    Fail-open: a model outage or a bad answer costs the observations of this
+    pass, never the caller, so this returns None and logs instead of raising; the
+    facts it did not get to stay pending for the next pass.
     """
-    if not consolidate_enabled() or not facts:
-        return 0
-    try:
-        # Imported here so that the default (off) path never loads the vendored
-        # consolidation code.
-        from app.modules.weftmem.adapters.consolidator import FactConsolidator
+    if not consolidate_enabled():
+        return None
+    # Imported here so that the default (off) path never loads the vendored
+    # consolidation code.
+    from app.modules.weftmem.adapters.observation_consolidator import (
+        ObservationConsolidator,
+    )
 
-        summaries = await asyncio.wait_for(
-            FactConsolidator(llm).consolidate(facts), CONSOLIDATE_TIMEOUT_S
-        )
-        if summaries:
-            _ = await engine.write_facts(summaries)
+    try:
+        async with _consolidation_lock(scope):
+            report = await asyncio.wait_for(
+                ObservationConsolidator(engine, llm, consolidation_config()).run(scope),
+                CONSOLIDATE_TIMEOUT_S,
+            )
     except Exception as exc:  # fail open, see the module docstring
         logger.warning("weftmem consolidation skipped: %r", exc)
-        return 0
-    return len(summaries)
+        return None
+    logger.info(
+        "weftmem consolidation: %d facts read, %d observations created, %d updated, "
+        "%d deleted, %d left pending",
+        report.facts_read,
+        report.created,
+        report.updated,
+        report.deleted,
+        report.failed,
+    )
+    return report
+
+
+def _consolidation_lock(scope: Scope) -> asyncio.Lock:
+    lock = _consolidation_locks.get(scope)
+    if lock is None:
+        lock = _consolidation_locks[scope] = asyncio.Lock()
+    return lock
 
 
 def default_engine() -> WeftMemEngine:
@@ -268,9 +481,9 @@ def default_engine() -> WeftMemEngine:
     but not restarts until the Qdrant/Neo4j adapters (M2) replace it."""
     global _engine  # noqa: PLW0603 - one engine per process by design
     if _engine is None:
-        _engine = WeftMemEngine(
-            InMemoryMemoryStore(), {Channel.LEXICAL: InMemoryLexicalIndex()}
-        )
+        store = InMemoryMemoryStore()
+        channels: dict[Channel, SearchIndex] = {Channel.LEXICAL: InMemoryLexicalIndex()}
+        _engine = WeftMemEngine(store, with_extra_arms(store, channels))
     return _engine
 
 
@@ -303,9 +516,11 @@ async def engine_for(context: AgentContext) -> WeftMemEngine:
             engine = default_engine()
             if key not in _warned_fallback:
                 _warned_fallback.add(key)
-                logger.warning(
+                # Error, not warning: what chat remembers from here on is lost
+                # when this process ends.
+                logger.error(
                     "weftmem: %s store / %s index unavailable, using "
-                    "in-memory memory and lexical search: %r",
+                    "in-memory memory and lexical search (NOT persisted): %r",
                     key[0],
                     key[1],
                     exc,
@@ -314,9 +529,7 @@ async def engine_for(context: AgentContext) -> WeftMemEngine:
     return engine
 
 
-async def _build_engine(
-    context: AgentContext, key: tuple[str, str]
-) -> WeftMemEngine:
+async def _build_engine(context: AgentContext, key: tuple[str, str]) -> WeftMemEngine:
     """Assemble the real backends. Raises on any failure so the caller can
     fall back; never called for the memory/lexical combination."""
     store_name, index_name = key
@@ -349,7 +562,10 @@ async def _build_engine(
 
         channels[Channel.DENSE] = DenseLocalIndex()
     if index_name == "qdrant":
-        from app.modules.weftmem.adapters.qdrant_index import QdrantSearchIndex
+        from app.modules.weftmem.adapters.qdrant_index import (
+            CachingEmbedder,
+            QdrantSearchIndex,
+        )
         from app.services.vector_db.vector_db_provider_factory import (
             VectorDBProviderFactory,
         )
@@ -358,7 +574,11 @@ async def _build_engine(
             logger=logger_, config_service=config_service
         )
         channels[Channel.DENSE] = QdrantSearchIndex(
-            vector_db, await _build_embedder(config_service), DENSE_COLLECTION
+            vector_db,
+            # One embedding per question, shared by the dense, temporal and graph
+            # channels, which all rank from it.
+            CachingEmbedder(await _build_embedder(config_service)),
+            DENSE_COLLECTION,
         )
     reranker: Reranker | None = None
     if rerank_enabled():
@@ -367,12 +587,35 @@ async def _build_engine(
         from app.modules.weftmem.adapters.rerank import CrossEncoderReranker
 
         reranker = CrossEncoderReranker()
-    return WeftMemEngine(
+    engine = WeftMemEngine(
         store,
-        channels,
+        with_extra_arms(store, channels),
         reranker=reranker,
+        rerank_top_n=rerank_top_n(),
         fact_budget_share=fact_budget_share(),
     )
+    await warm_up(engine)
+    return engine
+
+
+#: Nobody's memory: the scope a warm-up recall reads, so it finds nothing and
+#: touches no one's data.
+_WARM_UP_SCOPE = Scope(org_id="weftmem-warm-up", user_id="weftmem-warm-up")
+
+
+async def warm_up(engine: WeftMemEngine) -> None:
+    """Pay the one-time costs of a recall (the embedding model, the first
+    connections, the date parser) while the engine is built, not in the first
+    user's turn, whose recall has a few seconds and is dropped when it overruns.
+    Fail-open: a warm-up that fails only means the first recall is slow."""
+    try:
+        _ = await engine.recall(
+            RecallQuery(
+                query="warm up, last Friday", scope=_WARM_UP_SCOPE, max_tokens=1
+            )
+        )
+    except Exception as exc:
+        logger.warning("weftmem warm-up skipped: %r", exc)
 
 
 def _embedding_configs(ai_models: object) -> list[object] | None:
@@ -462,11 +705,19 @@ def render_note(result: RecallResult) -> str | None:
     # Deduped here as well as in fusion: a caller that also passes conversation
     # context can hand the same turn in twice, and the repeat would eat budget
     # the next hit needed.
-    for hit in dedupe_hits(result.hits):
-        when = hit.occurred_at.date().isoformat() if hit.occurred_at else "undated"
-        who = hit.speaker or "unknown"
-        lines.append(f"- ({when}, {who}) {hit.text}")
+    lines.extend(_note_line(hit) for hit in dedupe_hits(result.hits))
+    if result.source_turns:
+        # What the lines above were read from, word for word: a fact is a
+        # summary and the dialogue behind it may hold the detail a question asks.
+        lines.append(NOTE_SOURCES_HEADER)
+        lines.extend(_note_line(turn) for turn in result.source_turns)
     return "\n".join(lines)
+
+
+def _note_line(hit: RecallHit) -> str:
+    when = hit.occurred_at.date().isoformat() if hit.occurred_at else "undated"
+    who = hit.speaker or "unknown"
+    return f"- ({when}, {who}) {hit.text}"
 
 
 def _scope(context: AgentContext) -> Scope | None:
@@ -504,6 +755,8 @@ def weftmem_recall(
                             # A count ceiling only when the deployment asks for
                             # one: by default the token budget decides.
                             max_hits=RECALL_MAX_HITS,
+                            include_source_turns=SOURCE_TURN_TOKENS > 0,
+                            max_source_turn_tokens=SOURCE_TURN_TOKENS,
                         )
                     ),
                     RECALL_TIMEOUT_S,
@@ -523,6 +776,103 @@ def weftmem_recall(
         await next_fn()
 
     return _middleware
+
+
+def _retain_item(turns: Sequence[Turn], mode: str) -> RetainItem | None:
+    """One finished exchange as one content item.
+
+    The unit is the exchange, not the conversation: it is what has just
+    happened, it is small enough to read in one call, and its id is a function
+    of its turns, so retaining it again replaces what it produced.
+    """
+    spoken = [t for t in turns if mode == "exchange" or t.role is Role.USER]
+    if not spoken:
+        return None
+    return RetainItem(
+        content="\n".join(f"{_SPEAKER[t.role]}: {t.text}" for t in spoken),
+        document_id=f"turn:{spoken[0].turn_id}",
+        source_turn_ids=tuple(t.turn_id for t in spoken),
+        context=CHAT_CONTEXT,
+        event_date=spoken[0].occurred_at,
+    )
+
+
+def _llm_for(context: AgentContext) -> LLMInterface | None:
+    """Hindsight's LLM interface over the chat model this request already uses,
+    so memory needs no second credential. None when the context carries no
+    model."""
+    if context.llm is None:
+        return None
+    from app.modules.weftmem.adapters.chat_model_llm import ChatModelLLM
+
+    return ChatModelLLM(context.llm)
+
+
+def _extractor_for(context: AgentContext) -> Extractor | None:
+    """Fact extraction on that model."""
+    llm = _llm_for(context)
+    if llm is None:
+        return None
+    from app.modules.weftmem.adapters.fact_extractor import FactExtractor
+
+    return FactExtractor(llm, retain_config())
+
+
+async def _retain(
+    engine: WeftMemEngine,
+    scope: Scope,
+    item: RetainItem,
+    extractor: Extractor,
+    llm: LLMInterface | None,
+    run_id: str,
+) -> None:
+    try:
+        ack = await asyncio.wait_for(
+            engine.retain(scope, [item], extractor=extractor), EXTRACT_TIMEOUT_S
+        )
+    except Exception as exc:  # fail open: the turns are already stored
+        logger.error("weftmem retain failed (run=%s): %r", run_id, exc)
+        return
+    logger.info("weftmem retain (run=%s): %d facts", run_id, len(ack.fact_ids))
+    if llm is not None:
+        # Reads these facts, with any earlier ones still pending, into observations.
+        _ = await consolidate_observations(engine, llm, scope)
+
+
+def _spawn_retain(
+    engine: WeftMemEngine,
+    scope: Scope,
+    context: AgentContext,
+    turns: Sequence[Turn],
+    run_id: str,
+) -> None:
+    mode = extract_mode()
+    if mode == "off":
+        return
+    item = _retain_item(turns, mode)
+    extractor = _extractor_for(context)
+    if item is None or extractor is None:
+        if extractor is None:
+            logger.warning("weftmem retain skipped (run=%s): no chat model", run_id)
+        return
+    if len(_retain_tasks) >= EXTRACT_MAX_PENDING:
+        logger.error(
+            "weftmem retain dropped (run=%s): %d already in flight",
+            run_id,
+            len(_retain_tasks),
+        )
+        return
+    task = asyncio.create_task(
+        _retain(engine, scope, item, extractor, _llm_for(context), run_id)
+    )
+    _retain_tasks.add(task)
+    task.add_done_callback(_retain_tasks.discard)
+
+
+async def drain_retains() -> None:
+    """Wait for extractions in flight: for shutdown, and for tests."""
+    if _retain_tasks:
+        _ = await asyncio.gather(*_retain_tasks, return_exceptions=True)
 
 
 def _turn_id(scope: Scope, context: AgentContext, role: Role, text: str) -> str:
@@ -572,13 +922,15 @@ def weftmem_write(
             return
         try:
             resolved = engine or await engine_for(context)
-            _ = await asyncio.wait_for(
-                resolved.write_turns(turns), WRITE_TIMEOUT_S
-            )
+            _ = await asyncio.wait_for(resolved.write_turns(turns), WRITE_TIMEOUT_S)
         except Exception as exc:  # fail open, see the module docstring
             logger.warning(
                 "weftmem write skipped (run=%s): %r", run.identity.run_id, exc
             )
+            return
+        # The turns are stored; reading them for facts is slower and may fail,
+        # so it runs on its own and is never waited for.
+        _spawn_retain(resolved, scope, context, turns, run.identity.run_id)
 
     return _middleware
 
@@ -586,15 +938,30 @@ def weftmem_write(
 __all__ = [
     "CONSOLIDATE_ENV_VAR",
     "MEMORY_NOTE_MAX_TOKENS",
+    "CHUNK_CONTEXT_ENV_VAR",
+    "CHUNK_SIZE_ENV_VAR",
+    "CONSOLIDATE_BATCH_ENV_VAR",
+    "EXTRACT_ENV_VAR",
+    "GRAPH_ENV_VAR",
+    "TEMPORAL_ENV_VAR",
+    "OBSERVATIONS_MISSION_ENV_VAR",
+    "RETAIN_MISSION_ENV_VAR",
     "WEFTMEM_ENV_VAR",
     "consolidate_enabled",
-    "consolidate_facts",
+    "consolidation_config",
+    "consolidate_observations",
     "default_engine",
+    "drain_retains",
     "engine_for",
+    "extract_mode",
+    "graph_enabled",
     "index_kind",
     "register_weftmem_hooks",
     "render_note",
+    "retain_config",
     "store_kind",
+    "temporal_enabled",
+    "warm_up",
     "weftmem_enabled",
     "weftmem_recall",
     "weftmem_write",
