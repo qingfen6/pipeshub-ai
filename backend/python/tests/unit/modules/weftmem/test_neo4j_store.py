@@ -36,7 +36,10 @@ class MemoryGraph:
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def batch_upsert_nodes(
-        self, nodes: list[dict[str, Any]], collection: str, transaction: str | None = None
+        self,
+        nodes: list[dict[str, Any]],
+        collection: str,
+        transaction: str | None = None,
     ) -> bool | None:
         for node in nodes:
             self.nodes[(collection, node["id"])] = dict(node)
@@ -78,7 +81,8 @@ class MemoryGraph:
         return [
             dict(node)
             for (coll, _), node in self.nodes.items()
-            if coll == collection and all(node.get(field) == value for field, value in filters.items())
+            if coll == collection
+            and all(node.get(field) == value for field, value in filters.items())
         ]
 
     async def update_node_fields_if_match(
@@ -92,7 +96,9 @@ class MemoryGraph:
         lock = self._locks.setdefault((collection, key), asyncio.Lock())
         async with lock:
             node = self.nodes.get((collection, key))
-            if node is None or any(node.get(field) != value for field, value in expected.items()):
+            if node is None or any(
+                node.get(field) != value for field, value in expected.items()
+            ):
                 return False
             node.update(updates)
             return True
@@ -130,7 +136,9 @@ def fact(fact_id: str, scope: Scope = SCOPE, **overrides: object) -> Fact:
 
 async def test_put_and_get_roundtrip_keeps_request_order() -> None:
     memory, _graph = store()
-    await memory.put_turns([turn("t1", text="one"), turn("t2", text="two"), turn("t3", text="three")])
+    await memory.put_turns(
+        [turn("t1", text="one"), turn("t2", text="two"), turn("t3", text="three")]
+    )
     await memory.put_fact(fact("f1"))
     await memory.put_fact(fact("f2", speaker="Ann", entities=("Ann",), suspicious=True))
 
@@ -162,7 +170,9 @@ async def test_reusing_an_id_across_scopes_is_refused() -> None:
 
     # The refused batch writes nothing, including its other records.
     with pytest.raises(OwnershipError):
-        await memory.put_turns([turn("t9", scope=OTHER_USER), turn("t1", scope=OTHER_USER)])
+        await memory.put_turns(
+            [turn("t9", scope=OTHER_USER), turn("t1", scope=OTHER_USER)]
+        )
     assert (TURNS, "t9") not in graph.nodes
     assert graph.nodes[(TURNS, "t1")]["user_id"] == "user-1"
     assert graph.nodes[(FACTS, "f1")]["user_id"] == "user-1"
@@ -171,7 +181,9 @@ async def test_reusing_an_id_across_scopes_is_refused() -> None:
 async def test_supersede_closes_the_old_version_and_records_predecessors() -> None:
     memory, graph = store()
     await memory.put_fact(fact("f1", valid_from=NOW))
-    successor = fact("f2", created_at=NOW + timedelta(days=1), valid_from=NOW + timedelta(hours=1))
+    successor = fact(
+        "f2", created_at=NOW + timedelta(days=1), valid_from=NOW + timedelta(hours=1)
+    )
 
     await memory.supersede(SCOPE, "f1", successor)
 
@@ -207,15 +219,23 @@ async def test_concurrent_supersedes_close_the_fact_exactly_once() -> None:
     reads = graph.get_nodes_by_field_in
 
     async def pause_on_the_first_read(
-        collection: str, field_name: str, field_values: list[Any],
-        return_fields: list[str] | None = None, transaction: str | None = None,
-        *, raise_on_error: bool = False,
+        collection: str,
+        field_name: str,
+        field_values: list[Any],
+        return_fields: list[str] | None = None,
+        transaction: str | None = None,
+        *,
+        raise_on_error: bool = False,
     ) -> list[dict[str, Any]]:
         # The first supersede takes its snapshot, then stalls. The second one
         # closes the fact meanwhile, so the first resumes with a stale
         # "current" snapshot and can only lose at the compare-and-set.
         rows = await reads(
-            collection, field_name, field_values, return_fields, transaction,
+            collection,
+            field_name,
+            field_values,
+            return_fields,
+            transaction,
             raise_on_error=raise_on_error,
         )
         if collection == FACTS and not started.is_set():
@@ -254,7 +274,9 @@ async def test_history_returns_versions_oldest_first() -> None:
 
 async def test_forget_removes_only_owned_records_and_reports_their_ids() -> None:
     memory, graph = store()
-    await memory.put_turns([turn("shared"), turn("mine", scope=AGENT_A), turn("theirs", scope=AGENT_B)])
+    await memory.put_turns(
+        [turn("shared"), turn("mine", scope=AGENT_A), turn("theirs", scope=AGENT_B)]
+    )
     await memory.put_turns([turn("foreign", scope=OTHER_USER)])
     await memory.put_fact(fact("fs"))
     await memory.put_fact(fact("fa", scope=AGENT_A))
@@ -278,14 +300,127 @@ async def test_forget_removes_only_owned_records_and_reports_their_ids() -> None
     assert set(graph.nodes) == {(TURNS, "foreign")}
 
 
+async def test_delete_document_removes_only_owned_facts_of_that_document() -> None:
+    memory, graph = store()
+    await memory.put_fact(fact("a1", document_id="doc-a"))
+    await memory.put_fact(fact("a2", document_id="doc-a"))
+    await memory.put_fact(fact("b1", document_id="doc-b"))
+    await memory.put_fact(fact("theirs", scope=OTHER_USER, document_id="doc-a"))
+
+    removed = await memory.delete_document(SCOPE, "doc-a", keep={"a2"})
+
+    assert removed == ["a1"]
+    assert {key for _, key in graph.nodes} == {"a2", "b1", "theirs"}
+
+
+async def test_the_new_fact_fields_survive_the_round_trip() -> None:
+    memory, _ = store()
+    await memory.put_fact(
+        fact(
+            "f1",
+            document_id="doc-a",
+            chunk_index=2,
+            mentioned_at=NOW,
+            caused_by=("f0",),
+        )
+    )
+    [stored] = await memory.get_facts(SCOPE, ["f1"])
+    assert stored.document_id == "doc-a"
+    assert stored.chunk_index == 2
+    assert stored.mentioned_at == NOW
+    assert stored.caused_by == ("f0",)
+
+
+async def test_owned_returns_what_forget_would_delete() -> None:
+    memory, _ = store()
+    await memory.put_turns([turn("t1"), turn("t2", scope=AGENT_A)])
+    await memory.put_turns([turn("foreign", scope=OTHER_USER)])
+    await memory.put_fact(fact("f1"))
+    await memory.put_fact(fact("f2", scope=AGENT_A))
+
+    turns, facts = await memory.owned(AGENT_A)
+    assert [t.turn_id for t in turns] == ["t2"]
+    assert [f.fact_id for f in facts] == ["f2"]
+
+
+async def test_observation_fields_survive_the_round_trip() -> None:
+    memory, _ = store()
+    await memory.put_fact(
+        fact(
+            "o1",
+            kind=FactKind.OBSERVATION,
+            source_fact_ids=("f1", "f2"),
+            consolidated_at=NOW,
+        )
+    )
+    [stored] = await memory.get_facts(SCOPE, ["o1"])
+    assert stored.kind is FactKind.OBSERVATION
+    assert stored.source_fact_ids == ("f1", "f2")
+    assert stored.consolidated_at == NOW
+    assert stored.proof_count == 2
+
+
+async def test_delete_facts_removes_only_owned_ids_and_reports_them() -> None:
+    memory, graph = store()
+    await memory.put_fact(fact("mine"))
+    await memory.put_fact(fact("shared-by-agent", scope=AGENT_A))
+    await memory.put_fact(fact("theirs", scope=OTHER_USER))
+
+    deleted = await memory.delete_facts(
+        AGENT_A, ["mine", "shared-by-agent", "theirs", "none"]
+    )
+
+    # An agent may delete its own, not the user's shared memory, nor a stranger's.
+    assert deleted == ["shared-by-agent"]
+    assert {key for _, key in graph.nodes} == {"mine", "theirs"}
+
+
+async def test_unconsolidated_skips_read_facts_observations_and_closed_versions() -> (
+    None
+):
+    memory, _ = store()
+    await memory.put_fact(fact("late", valid_from=NOW + timedelta(days=2)))
+    await memory.put_fact(fact("early", valid_from=NOW))
+    await memory.put_fact(fact("read", consolidated_at=NOW))
+    await memory.put_fact(
+        fact("obs", kind=FactKind.OBSERVATION, source_fact_ids=("early",))
+    )
+    await memory.put_fact(fact("theirs", scope=OTHER_USER))
+    await memory.put_fact(fact("retracted", status=FactStatus.RETRACTED))
+
+    pending = await memory.unconsolidated(SCOPE, limit=10)
+
+    assert [f.fact_id for f in pending] == ["early", "late"]
+    assert [f.fact_id for f in await memory.unconsolidated(SCOPE, limit=1)] == ["early"]
+
+
+async def test_facts_by_entities_reads_what_the_scope_may_see() -> None:
+    memory, _ = store()
+    await memory.put_fact(fact("mine", entities=("Nate", "turtles")))
+    await memory.put_fact(fact("private", scope=AGENT_A, entities=("nate",)))
+    await memory.put_fact(fact("theirs", scope=OTHER_USER, entities=("Nate",)))
+    await memory.put_fact(fact("none", entities=("Joanna",)))
+
+    found = await memory.facts_by_entities(AGENT_A, {"nate"}, per_entity_limit=5)
+    assert {f.fact_id for f in found} == {"mine", "private"}
+
+    only_user = await memory.facts_by_entities(SCOPE, {"nate"}, per_entity_limit=5)
+    # A user-level reader does not see an agent's private memory.
+    assert {f.fact_id for f in only_user} == {"mine"}
+
+
 async def test_invisible_ids_are_skipped() -> None:
     memory, _graph = store()
     await memory.put_turns([turn("mine", scope=AGENT_A), turn("theirs", scope=AGENT_B)])
     await memory.put_fact(fact("fa", scope=AGENT_A))
     await memory.put_fact(fact("fb", scope=AGENT_B))
 
-    assert await memory.get_turns(AGENT_B, ["mine", "theirs"]) == [turn("theirs", scope=AGENT_B)]
-    assert await memory.get_facts(AGENT_B, ["fa", "fb", "nope"]) == [fact("fb", scope=AGENT_B)]
+    assert await memory.get_turns(AGENT_B, ["mine", "theirs"]) == [
+        turn("theirs", scope=AGENT_B)
+    ]
+    assert await memory.get_facts(AGENT_B, ["fa", "fb", "nope"]) == [
+        fact("fb", scope=AGENT_B)
+    ]
     # A fact this scope cannot see cannot be closed by it.
     with pytest.raises(KeyError):
         await memory.supersede(AGENT_B, "fa", fact("fx", scope=AGENT_B))

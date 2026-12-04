@@ -1,14 +1,15 @@
-"""Consolidation: two repeats of one thing become one summary, originals stay.
+"""Consolidation at the product's edge: the switch, the call site, the subset.
 
-No network, no model, no database: the LLM is a fake that answers in the shape
-the vendored schema expects, and the store and index are the in-memory ones.
+What consolidation decides is tested in `test_observation_consolidator.py`; here
+are the pieces around it: when it runs, that it can never fail the caller, and
+that the vendored code it stands on is still the self-contained subset it says it
+is.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,12 +22,7 @@ from app.agents.agent_loop import weftmem_wiring
 from app.agents.agent_loop.weftmem_wiring import (
     CONSOLIDATE_ENV_VAR,
     consolidate_enabled,
-    consolidate_facts,
-)
-from app.modules.weftmem.adapters.consolidator import (
-    AGGREGATE_PREDICATE,
-    FactConsolidator,
-    candidate_blocks,
+    consolidate_observations,
 )
 from app.modules.weftmem.engine import WeftMemEngine
 from app.modules.weftmem.lexical_index import InMemoryLexicalIndex
@@ -35,14 +31,13 @@ from app.modules.weftmem.models import (
     Channel,
     Fact,
     FactKind,
-    FactStatus,
     ItemType,
     RecallQuery,
     Scope,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    pass
 
 SCOPE = Scope(org_id="org", user_id="user")
 NOW = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
@@ -50,255 +45,64 @@ WALK_1 = datetime(2022, 10, 25, tzinfo=UTC)
 WALK_2 = datetime(2023, 1, 3, tzinfo=UTC)
 
 
-def _fact(
-    fact_id: str,
-    text: str,
-    entities: tuple[str, ...],
-    *,
-    valid_from: datetime | None = None,
-    turns: tuple[str, ...] = ("t1",),
-    scope: Scope = SCOPE,
-) -> Fact:
+def _walk(n: int, when: datetime) -> Fact:
     return Fact(
-        fact_id=fact_id,
-        scope=scope,
+        fact_id=f"walk-{n}",
+        scope=SCOPE,
         kind=FactKind.WORLD,
-        text=text,
-        entities=entities,
-        valid_from=valid_from,
+        text=f"Nate took his turtles for a walk | When: {when:%Y-%m-%d}",
+        entities=("Nate", "turtles"),
+        valid_from=when,
+        valid_to=when,
         created_at=NOW,
-        source_turn_ids=turns,
+        source_turn_ids=(f"t{n}",),
     )
 
 
-def _walk_facts() -> list[Fact]:
-    return [
-        _fact(
-            "walk-1",
-            "Nate took his turtles out for a walk | When: 2022-10-25",
-            ("Nate", "turtles"),
-            valid_from=WALK_1,
-            turns=("t1", "t2"),
-        ),
-        _fact(
-            "walk-2",
-            "Nate took his turtles for a walk in the park again | When: 2023-01-03",
-            ("nate", "Turtles", "park"),
-            valid_from=WALK_2,
-            turns=("t2", "t9"),
-        ),
-    ]
+class _Model:
+    """Reads the prompt's fact ids and records everything as one observation."""
 
-
-class _FakeLLM:
-    """Answers the consolidation prompt without a model.
-
-    `groups` lists, per call, the aliases (F1, F2, ...) the fake declares to be
-    repeats of one another; the first one carries the sentence.
-    """
-
-    def __init__(
-        self,
-        groups: list[list[str]] | None = None,
-        sentence: str = "Nate took his turtles for a walk twice.",
-        *,
-        fail_when: Callable[[str], bool] | None = None,
-    ) -> None:
+    def __init__(self, *, gate: asyncio.Event | None = None) -> None:
+        super().__init__()
         self.calls = 0
-        self.prompts: list[str] = []
-        self._groups = groups if groups is not None else [["F1", "F2"]]
-        self._sentence = sentence
-        self._fail_when = fail_when
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self._gate = gate
 
     async def call(self, **kwargs: Any) -> Any:  # noqa: ANN401 - mirrors the port
+        import re
+
         self.calls += 1
-        user = str(kwargs["messages"][1]["content"])
-        self.prompts.append(user)
-        if self._fail_when is not None and self._fail_when(user):
-            raise RuntimeError("model unavailable")
-        aliases = re.findall(r"^\[(F\d+)\]", user, flags=re.MULTILINE)
-        first_of = {a: g[0] for g in self._groups for a in g}
-        entries: list[dict[str, Any]] = []
-        for alias in aliases:
-            head = first_of.get(alias)
-            entries.append(
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self._gate is not None:
+                await self._gate.wait()
+            user = str(kwargs["messages"][1]["content"])
+            aliases = re.findall(r"^\[(F\d+)\]", user, flags=re.MULTILINE)
+            facts = [
                 {
                     "fact_id": alias,
                     "about": "Nate's turtles",
                     "kind": "lasting",
                     "existing": [],
-                    "adds": "yes" if head == alias else "no",
-                    "new": [self._sentence] if head == alias else [],
-                    "same_as_fact": head if head not in (None, alias) else None,
+                    "adds": "yes" if alias == aliases[0] else "no",
+                    "new": ["Nate took his turtles for a walk twice."]
+                    if alias == aliases[0]
+                    else [],
+                    "same_as_fact": None if alias == aliases[0] else aliases[0],
                 }
-            )
-        return SimpleNamespace(content={"facts": entries, "deletes": []})
+                for alias in aliases
+            ]
+            return SimpleNamespace(content={"facts": facts})
+        finally:
+            self.in_flight -= 1
 
 
-def test_two_repeats_become_one_summary_and_the_originals_stay() -> None:
-    async def scenario() -> tuple[list[Fact], WeftMemEngine]:
-        originals = _walk_facts()
-        engine = WeftMemEngine(
-            InMemoryMemoryStore(), {Channel.LEXICAL: InMemoryLexicalIndex()}
-        )
-        await engine.write_facts(originals)
-        summaries = await FactConsolidator(_FakeLLM(), now=NOW).consolidate(originals)
-        await engine.write_facts(summaries)
-        return summaries, engine
-
-    summaries, engine = asyncio.run(scenario())
-
-    assert len(summaries) == 1
-    summary = summaries[0]
-    assert "twice" in summary.text
-    assert summary.predicate == AGGREGATE_PREDICATE
-    # Entities merge without duplicating by case, and the earliest source's
-    # spelling wins ("nate"/"Turtles" in the later fact do not replace it).
-    assert summary.entities == ("Nate", "turtles", "park")
-    # The window spans every source; the sources' turns are a union in order.
-    assert summary.valid_from == WALK_1
-    assert summary.valid_to == WALK_2
-    assert summary.source_turn_ids == ("t1", "t2", "t9")
-    assert summary.status is FactStatus.ACTIVE
-    assert summary.superseded_by is None
-
-    async def recall() -> set[str]:
-        result = await engine.recall(
-            RecallQuery(query="Nate turtles walk", scope=SCOPE, max_tokens=4000)
-        )
-        return {h.item_id for h in result.hits if h.item_type is ItemType.FACT}
-
-    found = asyncio.run(recall())
-    # Both originals are still recallable next to the summary.
-    assert {"walk-1", "walk-2", summary.fact_id} <= found
-
-
-def test_originals_are_stored_untouched() -> None:
-    async def scenario() -> list[Fact]:
-        store = InMemoryMemoryStore()
-        engine = WeftMemEngine(store, {Channel.LEXICAL: InMemoryLexicalIndex()})
-        originals = _walk_facts()
-        await engine.write_facts(originals)
-        await engine.write_facts(
-            await FactConsolidator(_FakeLLM(), now=NOW).consolidate(originals)
-        )
-        return await store.get_facts(SCOPE, ["walk-1", "walk-2"])
-
-    stored = asyncio.run(scenario())
-
-    assert {f.fact_id: (f.status, f.superseded_by, f.valid_to) for f in stored} == {
-        "walk-1": (FactStatus.ACTIVE, None, None),
-        "walk-2": (FactStatus.ACTIVE, None, None),
-    }
-
-
-def test_the_summary_id_is_deterministic() -> None:
-    async def run_once() -> str:
-        out = await FactConsolidator(_FakeLLM(), now=NOW).consolidate(_walk_facts())
-        return out[0].fact_id
-
-    first = asyncio.run(run_once())
-    # Input order must not matter: the id names the group, not the sequence.
-    async def reversed_input() -> str:
-        out = await FactConsolidator(_FakeLLM(), now=NOW).consolidate(
-            list(reversed(_walk_facts()))
-        )
-        return out[0].fact_id
-
-    assert asyncio.run(reversed_input()) == first
-    assert asyncio.run(run_once()) == first
-
-
-def test_no_shared_entity_means_no_model_call() -> None:
-    facts = [
-        _fact("a", "Joanna likes tea", ("Joanna", "tea")),
-        _fact("b", "Nate likes coffee", ("Nate", "coffee")),
-    ]
-    llm = _FakeLLM()
-
-    out = asyncio.run(FactConsolidator(llm, now=NOW).consolidate(facts))
-
-    assert out == []
-    assert llm.calls == 0
-
-
-def test_an_entity_everyone_mentions_is_not_a_block() -> None:
-    facts = [
-        _fact(f"f{i}", f"Joanna did thing {i}", ("Joanna", f"thing{i}"))
-        for i in range(6)
-    ]
-
-    assert len(candidate_blocks(facts, max_size=5)) == 0
-    assert len(candidate_blocks(facts, max_size=6)) == 1
-
-
-def test_a_model_that_cites_one_fact_makes_no_group() -> None:
-    llm = _FakeLLM(groups=[["F1"]])
-
-    out = asyncio.run(FactConsolidator(llm, now=NOW).consolidate(_walk_facts()))
-
-    assert out == []
-    assert llm.calls == 1
-
-
-def test_a_cited_id_from_outside_the_block_is_ignored() -> None:
-    class _Inventor(_FakeLLM):
-        async def call(self, **kwargs: Any) -> Any:  # noqa: ANN401
-            reply = await super().call(**kwargs)
-            reply.content["facts"][1]["same_as_fact"] = "F99"
-            return reply
-
-    out = asyncio.run(
-        FactConsolidator(_Inventor(), now=NOW).consolidate(_walk_facts())
+def _engine() -> WeftMemEngine:
+    return WeftMemEngine(
+        InMemoryMemoryStore(), {Channel.LEXICAL: InMemoryLexicalIndex()}
     )
-
-    # F2 no longer points at F1 and F99 is not in the block: nothing to fold.
-    assert out == []
-
-
-def test_summaries_are_not_summarised_again() -> None:
-    async def scenario() -> tuple[int, int]:
-        llm = _FakeLLM()
-        consolidator = FactConsolidator(llm, now=NOW)
-        first = await consolidator.consolidate(_walk_facts())
-        again = await consolidator.consolidate([*_walk_facts(), *first])
-        return len(first), len(again)
-
-    first, again = asyncio.run(scenario())
-
-    assert first == 1
-    # The second pass sees the same two sources and the summary, which it skips,
-    # so it yields the same single summary rather than a summary of summaries.
-    assert again == 1
-
-
-def test_one_failing_block_does_not_cost_the_others() -> None:
-    facts = [
-        *_walk_facts(),
-        _fact("c1", "Joanna wrote a script", ("Joanna", "script"), valid_from=WALK_1),
-        _fact("c2", "Joanna rewrote her script", ("Joanna", "script"), valid_from=WALK_2),
-    ]
-    llm = _FakeLLM(fail_when=lambda prompt: "script" in prompt)
-
-    out = asyncio.run(FactConsolidator(llm, now=NOW).consolidate(facts))
-
-    assert len(out) == 1
-    assert "turtles" in out[0].text.lower() or "Nate" in out[0].text
-
-
-def test_every_block_failing_raises() -> None:
-    llm = _FakeLLM(fail_when=lambda _prompt: True)
-
-    with pytest.raises(RuntimeError, match="model unavailable"):
-        asyncio.run(FactConsolidator(llm, now=NOW).consolidate(_walk_facts()))
-
-
-def test_mixed_scopes_are_refused() -> None:
-    other = Scope(org_id="org", user_id="someone-else")
-    facts = [*_walk_facts()[:1], _fact("x", "Nate again", ("Nate",), scope=other)]
-
-    with pytest.raises(ValueError, match="share a scope"):
-        asyncio.run(FactConsolidator(_FakeLLM(), now=NOW).consolidate(facts))
 
 
 # --- the switch and the fail-open call site -------------------------------
@@ -325,56 +129,79 @@ def test_a_bad_value_falls_back_to_off_and_warns_once(
     assert len(warned) == 1
 
 
-def test_off_does_not_call_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_off_does_not_call_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(CONSOLIDATE_ENV_VAR, raising=False)
-    llm = _FakeLLM()
-    engine = WeftMemEngine(
-        InMemoryMemoryStore(), {Channel.LEXICAL: InMemoryLexicalIndex()}
-    )
+    model = _Model()
+    engine = _engine()
+    _ = await engine.write_facts([_walk(1, WALK_1), _walk(2, WALK_2)])
 
-    written = asyncio.run(consolidate_facts(engine, llm, _walk_facts()))  # type: ignore[arg-type]
+    report = await consolidate_observations(engine, model, SCOPE)  # type: ignore[arg-type]
 
-    assert written == 0
-    assert llm.calls == 0
+    assert report is None
+    assert model.calls == 0
 
 
-def test_on_writes_the_summary_beside_the_originals(
+async def test_on_turns_the_pending_facts_into_an_observation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(CONSOLIDATE_ENV_VAR, "on")
+    engine = _engine()
+    _ = await engine.write_facts([_walk(1, WALK_1), _walk(2, WALK_2)])
 
-    async def scenario() -> tuple[int, int]:
-        store = InMemoryMemoryStore()
-        engine = WeftMemEngine(store, {Channel.LEXICAL: InMemoryLexicalIndex()})
-        originals = _walk_facts()
-        await engine.write_facts(originals)
-        written = await consolidate_facts(engine, _FakeLLM(), originals)  # type: ignore[arg-type]
-        result = await engine.recall(
-            RecallQuery(query="turtles walk twice", scope=SCOPE, max_tokens=4000)
+    report = await consolidate_observations(engine, _Model(), SCOPE)  # type: ignore[arg-type]
+
+    assert report is not None
+    assert (report.facts_read, report.created) == (2, 1)
+    result = await engine.recall(
+        RecallQuery(
+            query="turtles walk",
+            scope=SCOPE,
+            item_types=frozenset({ItemType.OBSERVATION}),
         )
-        facts = [h for h in result.hits if h.item_type is ItemType.FACT]
-        return written, len(facts)
-
-    written, recalled = asyncio.run(scenario())
-
-    assert written == 1
-    assert recalled == 3
+    )
+    assert [h.text for h in result.hits] == ["Nate took his turtles for a walk twice."]
 
 
-def test_a_failing_model_never_raises_out_of_the_call_site(
+async def test_a_failing_recall_never_raises_out_of_the_call_site(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv(CONSOLIDATE_ENV_VAR, "on")
     caplog.set_level("WARNING", logger=weftmem_wiring.logger.name)
-    engine = WeftMemEngine(
-        InMemoryMemoryStore(), {Channel.LEXICAL: InMemoryLexicalIndex()}
-    )
-    llm = _FakeLLM(fail_when=lambda _prompt: True)
+    engine = _engine()
+    _ = await engine.write_facts([_walk(1, WALK_1)])
 
-    written = asyncio.run(consolidate_facts(engine, llm, _walk_facts()))  # type: ignore[arg-type]
+    async def broken(_query: RecallQuery) -> None:
+        raise RuntimeError("index down")
 
-    assert written == 0
+    monkeypatch.setattr(engine, "recall", broken)
+
+    report = await consolidate_observations(engine, _Model(), SCOPE)  # type: ignore[arg-type]
+
+    assert report is None
     assert any("consolidation skipped" in r.getMessage() for r in caplog.records)
+    # Nothing was marked: the fact is still waiting for the next pass.
+    assert len(await engine.pending_consolidation(SCOPE, limit=5)) == 1
+
+
+async def test_two_passes_for_one_scope_do_not_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CONSOLIDATE_ENV_VAR, "on")
+    monkeypatch.setattr(weftmem_wiring, "_consolidation_locks", {})
+    gate = asyncio.Event()
+    model = _Model(gate=gate)
+    engine = _engine()
+    _ = await engine.write_facts([_walk(1, WALK_1), _walk(2, WALK_2)])
+
+    first = asyncio.create_task(consolidate_observations(engine, model, SCOPE))  # type: ignore[arg-type]
+    second = asyncio.create_task(consolidate_observations(engine, model, SCOPE))  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    gate.set()
+    reports = await asyncio.gather(first, second)
+
+    assert model.max_in_flight == 1
+    # The second pass found nothing left to read.
+    assert sorted(r.facts_read for r in reports if r is not None) == [0, 2]
 
 
 # --- the vendored subset ---------------------------------------------------
