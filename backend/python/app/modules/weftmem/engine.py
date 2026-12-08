@@ -24,6 +24,7 @@ from app.modules.weftmem.models import (
     RecallResult,
     RetainItem,
     Role,
+    Scope,
     Turn,
     WriteAck,
 )
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from datetime import datetime
 
-    from app.modules.weftmem.models import Scope
     from app.modules.weftmem.ports import (
         Extractor,
         IndexHit,
@@ -100,6 +100,11 @@ class WeftMemEngine:
         # Optional: without one, the engine remembers turns verbatim and
         # `retain` is unavailable.
         self._extractor = extractor
+        # The lexical index lives in this process's memory, so after a restart it
+        # is empty while the store is not. Users whose lexical index has been
+        # refilled from the store, and the refills in flight.
+        self._lexical_ready: set[tuple[str, str]] = set()
+        self._lexical_restores: dict[tuple[str, str], asyncio.Task[None]] = {}
 
     @property
     def store(self) -> MemoryStore:
@@ -359,7 +364,57 @@ class WeftMemEngine:
                 failures.append(outcome)
         return failures
 
+    async def _ensure_lexical(self, scope: Scope) -> None:
+        """Refill the lexical channel from the store once per user per process.
+
+        Upstream's keyword search is a Postgres text index, so it survives a
+        restart; here it is `InMemoryLexicalIndex`, which does not. Without this
+        the channel is empty until something new is written, and recall quietly
+        runs on the other channels only. Only the lexical channel is refilled:
+        the dense channel is a persistent collection, and re-embedding to fill it
+        is what `rebuild_index` is for.
+
+        Fail-open: a refill that fails is logged and retried on the next recall;
+        recall goes on without the channel meanwhile. The refill runs as its own
+        task, so a recall that gives up waiting does not abandon it.
+        """
+        index = self._channels.get(Channel.LEXICAL)
+        key = (scope.org_id, scope.user_id)
+        if index is None or key in self._lexical_ready:
+            return
+        task = self._lexical_restores.get(key)
+        if task is None:
+            task = self._lexical_restores[key] = asyncio.ensure_future(
+                self._restore_lexical(index, key)
+            )
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("weftmem lexical restore skipped: %r", exc)
+
+    async def _restore_lexical(self, index: SearchIndex, key: tuple[str, str]) -> None:
+        started = time.perf_counter()
+        try:
+            # The user-level scope owns every agent's records of the user; the
+            # index applies the reader's visibility rule when it searches.
+            turns, facts = await self._store.owned(Scope(org_id=key[0], user_id=key[1]))
+            items = [*(_turn_item(t) for t in turns), *(_fact_item(f) for f in facts)]
+            for start in range(0, len(items), REBUILD_BATCH):
+                await index.upsert(items[start : start + REBUILD_BATCH])
+            self._lexical_ready.add(key)
+            logger.info(
+                "weftmem lexical index restored: %d turns, %d facts, %.2fs",
+                len(turns),
+                len(facts),
+                time.perf_counter() - started,
+            )
+        finally:
+            _ = self._lexical_restores.pop(key, None)
+
     async def recall(self, query: RecallQuery) -> RecallResult:
+        await self._ensure_lexical(query.scope)
         rankings = await self._search_channels(query)
         if query.fusion == "interleave":
             # Upstream recalls this way, without the cross-encoder, to find

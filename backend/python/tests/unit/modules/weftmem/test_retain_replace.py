@@ -189,8 +189,10 @@ async def test_rebuild_index_restores_recall_from_the_store() -> None:
     )
 
     # Same system of record, a new, empty index: what a model change or an
-    # index outage leaves behind.
-    fresh = WeftMemEngine(store, {Channel.LEXICAL: InMemoryLexicalIndex()})
+    # index outage leaves behind. A persistent channel (the dense one) is meant
+    # here; the in-memory lexical channel refills itself on the first recall,
+    # see test_lexical_restore.
+    fresh = WeftMemEngine(store, {Channel.DENSE: InMemoryLexicalIndex()})
     result = await fresh.recall(RecallQuery(query="turtles", scope=SCOPE))
     assert result.hits == ()
 
@@ -205,7 +207,7 @@ async def test_rebuild_index_only_touches_what_the_scope_owns() -> None:
     store = InMemoryMemoryStore()
     await store.put_fact(_fact("mine", "Nate has turtles", "doc"))
     await store.put_fact(_fact("theirs", "Nate has turtles", "doc", OTHER_USER))
-    fresh = WeftMemEngine(store, {Channel.LEXICAL: InMemoryLexicalIndex()})
+    fresh = WeftMemEngine(store, {Channel.DENSE: InMemoryLexicalIndex()})
 
     report = await fresh.rebuild_index(SCOPE)
 
