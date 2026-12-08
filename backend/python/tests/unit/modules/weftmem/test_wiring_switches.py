@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from app.agents.agent_loop.weftmem_wiring import (
     GRAPH_ENV_VAR,
     TEMPORAL_ENV_VAR,
+    combined_scoring_enabled,
     fact_budget_share,
     graph_enabled,
     index_kind,
@@ -44,6 +45,12 @@ def test_rerank_is_off_unless_asked_for() -> None:
     assert rerank_enabled("off") is False
     assert rerank_enabled("ON") is True
     assert rerank_enabled("1") is True
+
+
+def test_combined_scoring_is_opt_in() -> None:
+    assert combined_scoring_enabled("") is False
+    assert combined_scoring_enabled("off") is False
+    assert combined_scoring_enabled("on") is True
 
 
 def test_fact_share_defaults_to_the_measured_value() -> None:

@@ -38,6 +38,7 @@ from app.modules.weftmem.models import (
     Channel,
     Fact,
     FactKind,
+    IngestJob,
     ItemType,
     RecallQuery,
     RetainItem,
@@ -109,7 +110,7 @@ def _run(query: str, *, parent_run_id: str | None = None) -> RunScope:
             role_name="assistant", model="m", parent_run_id=parent_run_id
         ),
         spec=None,  # type: ignore[arg-type]
-        runtime=None,  # type: ignore[arg-type]
+        runtime=type("_Runtime", (), {"event_emitter": None})(),  # type: ignore[arg-type]
         goal=Goal(description=query),
     )
 
@@ -205,7 +206,9 @@ async def test_the_same_exchange_again_replaces_instead_of_duplicating(
     await _chat(engine, _context("I keep two turtles"), "Nice.")
     await _chat(engine, _context("I keep two turtles"), "Nice.")
 
-    assert len(extractor.items) == 2
+    # Same conversation, role and text give the same turn id and so the same
+    # durable job; the second exchange finds it completed and reads nothing.
+    assert len(extractor.items) == 1
     assert await _facts(engine, "turtles") == ["User: I keep two turtles"]
 
 
@@ -237,18 +240,27 @@ async def test_a_context_without_a_model_skips_extraction_and_says_so(
     assert await _facts(engine, "turtles") == []
 
 
-async def test_a_burst_past_the_limit_is_dropped_loudly(
+async def test_a_burst_past_the_limit_is_deferred_not_lost(
     monkeypatch: pytest.MonkeyPatch,
     extractor: _Extractor,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv(EXTRACT_ENV_VAR, "user")
     monkeypatch.setattr(weftmem_wiring, "EXTRACT_MAX_PENDING", 0)
-    with caplog.at_level(logging.ERROR, logger=weftmem_wiring.logger.name):
-        await _chat(_engine(), _context("I keep two turtles"), "Nice.")
+    engine = _engine()
+    with caplog.at_level(logging.WARNING, logger=weftmem_wiring.logger.name):
+        await _chat(engine, _context("I keep two turtles"), "Nice.")
 
     assert extractor.items == []
-    assert "weftmem retain dropped" in caplog.text
+    assert "weftmem retain queued" in caplog.text
+    [job] = await _jobs(engine)
+    assert job.status == "queued"
+
+    # Room again: the next write replays the deferred job and runs its own.
+    monkeypatch.setattr(weftmem_wiring, "EXTRACT_MAX_PENDING", 8)
+    await _chat(engine, _context("I live in Hangzhou"), "Ok.")
+    assert len(extractor.items) == 2
+    assert await _jobs(engine) == []
 
 
 async def test_sub_agents_and_failed_runs_read_nothing(
@@ -391,3 +403,78 @@ async def test_a_failed_extraction_does_not_start_a_consolidation(
     await _chat(_engine(), _context("I keep two turtles"), "Nice.")
 
     assert model.calls == 0
+
+
+async def _jobs(engine: WeftMemEngine) -> list[IngestJob]:
+    return await engine.store.pending_ingest_jobs(SCOPE, limit=10)
+
+
+async def _resume(engine: WeftMemEngine, context: AgentContext) -> None:
+    await weftmem_wiring._resume_pending_retains(  # pyright: ignore[reportPrivateUsage]
+        engine, context, SCOPE, "resume"
+    )
+    await drain_retains()
+
+
+async def test_a_failed_extraction_leaves_a_durable_job_that_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(EXTRACT_ENV_VAR, "user")
+    _serve(monkeypatch, _Extractor(fail=True))
+    engine = _engine()
+    await _chat(engine, _context("I keep two turtles"), "Nice.")
+
+    [job] = await _jobs(engine)
+    assert (job.status, job.attempts, job.error) == ("failed", 1, "RuntimeError")
+    assert job.mode == "user"
+    assert job.document_id.startswith("turn:")
+    assert await _facts(engine, "turtles") == []
+
+    # A restarted process has an empty task set and a working model.
+    _serve(monkeypatch, _Extractor())
+    await _resume(engine, _context("anything"))
+
+    assert await _jobs(engine) == []
+    assert await _facts(engine, "turtles") == ["User: I keep two turtles"]
+    stored = await engine.store.get_ingest_job(SCOPE, job.job_id)
+    assert stored is not None
+    assert (stored.status, stored.attempts, stored.error) == ("completed", 2, None)
+
+
+async def test_a_completed_job_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch, extractor: _Extractor
+) -> None:
+    monkeypatch.setenv(EXTRACT_ENV_VAR, "user")
+    engine = _engine()
+    await _chat(engine, _context("I keep two turtles"), "Nice.")
+    assert len(extractor.items) == 1
+
+    await _resume(engine, _context("anything"))
+
+    assert len(extractor.items) == 1
+    assert await _jobs(engine) == []
+
+
+async def test_a_job_whose_turns_are_gone_is_marked_failed(
+    monkeypatch: pytest.MonkeyPatch, extractor: _Extractor
+) -> None:
+    monkeypatch.setenv(EXTRACT_ENV_VAR, "user")
+    engine = _engine()
+    now = datetime.now(UTC)
+    await engine.store.put_ingest_job(
+        IngestJob(
+            job_id="j1",
+            scope=SCOPE,
+            turn_ids=("ghost",),
+            document_id="turn:ghost",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    await _resume(engine, _context("anything"))
+
+    stored = await engine.store.get_ingest_job(SCOPE, "j1")
+    assert stored is not None
+    assert (stored.status, stored.error) == ("failed", "source turns missing")
+    assert extractor.items == []
