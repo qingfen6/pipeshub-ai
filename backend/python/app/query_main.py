@@ -42,6 +42,7 @@ from app.api.routes.openai_models import router as openai_models_router
 from app.api.routes.skills import router as skills_router
 from app.api.routes.speech import router as speech_router
 from app.api.routes.toolsets import router as toolsets_router
+from app.api.routes.weftmem import router as weftmem_router  # noqa: E402 - after set_service_suffix(), like the imports around it
 from app.edition_containers import QueryAppContainer
 from app.edition_services import (  # noqa: E402 - like the imports around it, after set_service_suffix()
     configure_app,
@@ -603,6 +604,7 @@ app.include_router(agent_router, prefix="/api/v1/agent")
 app.include_router(skills_router, prefix="/api/v1/skills")
 app.include_router(toolsets_router)
 app.include_router(code_graph_router, prefix="/api/v1")
+app.include_router(weftmem_router, prefix="/api/v1")
 # These routes call whatever provider URL the body names, so only admins may reach them.
 app.include_router(health_router, prefix="/api/v1", dependencies=[Depends(require_admin_caller)])
 app.include_router(ai_models_registry_router, prefix="/api/v1")

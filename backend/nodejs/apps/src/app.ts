@@ -15,6 +15,7 @@ import { Logger } from './libs/services/logger.service';
 import { createHealthRouter } from './modules/tokens_manager/routes/health.routes';
 import { ConfigService } from './modules/tokens_manager/services/cm.service';
 import { createCodeGraphRouter } from './modules/enterprise_search/routes/code-graph.routes';
+import { createWeftmemRouter } from './modules/enterprise_search/routes/weftmem.routes';
 import { ErrorMiddleware } from './libs/middlewares/error.middleware';
 import { OAuthTokenService } from './modules/oauth_provider/services/oauth_token.service';
 import { registerOAuthTokenService } from './libs/services/oauth-token-service.provider';
@@ -733,6 +734,12 @@ export class Application {
     this.app.use(
       '/api/v1/code-graph',
       createCodeGraphRouter(this.esAgentContainer),
+    );
+
+    // what WeftMem has stored for the signed-in user (read-only memory viewer)
+    this.app.use(
+      '/api/v1/weftmem',
+      createWeftmemRouter(this.esAgentContainer),
     );
 
     // enterprise search connectors routes — pass the crawling container
