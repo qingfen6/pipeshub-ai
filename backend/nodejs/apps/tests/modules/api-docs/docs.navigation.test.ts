@@ -66,6 +66,7 @@ describe('ApiDocsService navigation from x-pipeshub-nav', () => {
       'Conversations',
       'Projects',
       'Code Graph',
+      'Memory',
       'Semantic Search',
       'Conversational Speech',
     ];

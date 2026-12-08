@@ -257,6 +257,8 @@ tags:
       way a browser's `maxLength` does, so an emoji counts as two characters.
   - name: Code Graph
     description: Code repositories indexed into a navigable code graph, and each one's graph status
+  - name: Memory
+    description: What the assistant's long-term memory (WeftMem) has stored for the signed-in user, read-only
   - name: Semantic Search
     description: Enterprise semantic search across all indexed knowledge with relevance scoring
   - name: Agents
@@ -503,6 +505,7 @@ x-pipeshub-nav:
           - Conversations
           - Projects
           - Code Graph
+          - Memory
           - Semantic Search
           - Conversational Speech
       - name: Agents
@@ -1079,6 +1082,167 @@ components:
             Headers to send with the request, exactly as given: the signed
             `Content-Type` on S3, `x-ms-blob-type` and `Content-Type` on Azure, the storage token
             on local storage.
+    WeftmemMemoryItem:
+      type: object
+      required: [id, type, text, date]
+      properties:
+        id:
+          type: string
+          description: Id of the turn, fact or observation.
+        type:
+          type: string
+          enum: [turn, fact, observation]
+          description: A turn is the words as said; a fact or observation was read out of them.
+        text:
+          type: string
+        speaker:
+          type: string
+          nullable: true
+          description: Who said it. Set on turns.
+        date:
+          type: string
+          format: date-time
+          description: When it happened. A turn's time, or a fact's mention time (else its creation time).
+        status:
+          type: string
+          nullable: true
+          description: A fact's lifecycle state (`active`, `conflicting`, `superseded`, `retracted`). Absent on turns.
+        entities:
+          type: array
+          items:
+            type: string
+        proof_count:
+          type: integer
+          nullable: true
+          description: On an observation, how many facts it was consolidated from.
+        suspicious:
+          type: boolean
+          description: The text looks like an instruction aimed at a model rather than something the user said.
+        conversation_id:
+          type: string
+          nullable: true
+    WeftmemMemoryPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WeftmemMemoryItem'
+        total:
+          type: integer
+          description: Matches before paging.
+        limit:
+          type: integer
+        offset:
+          type: integer
+    WeftmemMemoryDetail:
+      type: object
+      required: [item, sources, derived, history]
+      properties:
+        item:
+          $ref: '#/components/schemas/WeftmemMemoryItem'
+        sources:
+          type: array
+          description: What this was read from. A fact's turns, or an observation's facts.
+          items:
+            $ref: '#/components/schemas/WeftmemMemoryItem'
+        derived:
+          type: array
+          description: What was read out of this. A turn's facts, or a fact's observations.
+          items:
+            $ref: '#/components/schemas/WeftmemMemoryItem'
+        history:
+          type: array
+          description: Other versions of the same fact, oldest first.
+          items:
+            $ref: '#/components/schemas/WeftmemMemoryItem'
+    WeftmemStats:
+      type: object
+      required: [turns, facts, observations, inactive, entities, speakers]
+      properties:
+        turns:
+          type: integer
+        facts:
+          type: integer
+        observations:
+          type: integer
+        inactive:
+          type: integer
+          description: Facts that no longer hold (superseded or retracted).
+        entities:
+          type: integer
+        speakers:
+          type: object
+          description: Turn count per speaker.
+          additionalProperties:
+            type: integer
+        first_date:
+          type: string
+          format: date-time
+          nullable: true
+        last_date:
+          type: string
+          format: date-time
+          nullable: true
+    WeftmemEntity:
+      type: object
+      required: [name, mention_count]
+      properties:
+        name:
+          type: string
+        mention_count:
+          type: integer
+        first_seen:
+          type: string
+          format: date-time
+          nullable: true
+        last_seen:
+          type: string
+          format: date-time
+          nullable: true
+    WeftmemGraph:
+      type: object
+      required: [nodes, edges, total_nodes]
+      properties:
+        nodes:
+          type: array
+          items:
+            type: object
+            required: [id, type, label, date]
+            properties:
+              id:
+                type: string
+              type:
+                type: string
+                enum: [turn, fact, observation]
+              label:
+                type: string
+              date:
+                type: string
+                format: date-time
+        edges:
+          type: array
+          items:
+            type: object
+            required: [source, target, link_type, weight]
+            properties:
+              source:
+                type: string
+              target:
+                type: string
+              link_type:
+                type: string
+                description: '`entity` (two facts that name the same entity, linked in time order), `source` (an observation and a fact it rests on) or `caused_by`.'
+              entity:
+                type: string
+                nullable: true
+                description: The entity that joins two facts. Empty for the other link types.
+              weight:
+                type: number
+        total_nodes:
+          type: integer
+          description: Memories the user has, before the node ceiling was applied. The newest nodes are kept.
     ArtifactGalleryItem:
       type: object
       additionalProperties: false
@@ -72064,6 +72228,360 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '504':
           description: The query service did not answer within 15 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /weftmem/stats:
+    get:
+      tags:
+        - Memory
+      summary: Count what has been remembered
+      description: Read-only. The user and organization are taken from the caller's own token; nothing in the query string can name another person's memory. Counts of verbatim turns, facts and observations, how many facts no longer hold, and when the first and last memory happened.
+      operationId: getWeftmemStats
+      x-pipeshub-sdk: false
+      security:
+        - bearerAuth: []
+        - oauth2: [conversation:read]
+      responses:
+        '200':
+          description: Counts for the caller's memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeftmemStats'
+        '400':
+          $ref: '#/components/responses/XssRejected'
+        '401':
+          description: Missing, malformed or expired bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
+        '404':
+          description: Long-term memory is not switched on for this deployment. It is not an empty list, so that "nothing was remembered" is not confused with "memory is off".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The query service failed with another error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The query service could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: The query service did not answer within 20 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /weftmem/memories:
+    get:
+      tags:
+        - Memory
+      summary: List remembered items
+      description: Read-only. The user and organization are taken from the caller's own token; nothing in the query string can name another person's memory. Turns, facts and observations, newest first, one page at a time. Superseded and retracted facts are left out unless `status=all`.
+      operationId: listWeftmemMemories
+      x-pipeshub-sdk: false
+      security:
+        - bearerAuth: []
+        - oauth2: [conversation:read]
+      parameters:
+        - name: type
+          in: query
+          description: Repeat to ask for more than one kind. All kinds when omitted.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [turn, fact, observation]
+        - name: speaker
+          in: query
+          description: Only turns by this speaker.
+          schema:
+            type: string
+        - name: entity
+          in: query
+          description: Only facts and observations that name this entity.
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Case-insensitive text match.
+          schema:
+            type: string
+            maxLength: 200
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [current, all]
+            default: current
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: A page of memories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeftmemMemoryPage'
+        '400':
+          $ref: '#/components/responses/XssRejected'
+        '401':
+          description: Missing, malformed or expired bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
+        '404':
+          description: Long-term memory is not switched on for this deployment. It is not an empty list, so that "nothing was remembered" is not confused with "memory is off".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: A query value is out of range or not one of the allowed values (for example `limit` above its maximum, or an unknown `status`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The query service failed with another error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The query service could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: The query service did not answer within 20 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /weftmem/memories/{memoryId}:
+    get:
+      tags:
+        - Memory
+      summary: Read one remembered item
+      description: Read-only. The user and organization are taken from the caller's own token; nothing in the query string can name another person's memory. The item with what it was read from, what was read out of it, and its earlier versions.
+      operationId: getWeftmemMemory
+      x-pipeshub-sdk: false
+      security:
+        - bearerAuth: []
+        - oauth2: [conversation:read]
+      parameters:
+        - name: memoryId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The item and its provenance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeftmemMemoryDetail'
+        '400':
+          $ref: '#/components/responses/XssRejected'
+        '401':
+          description: Missing, malformed or expired bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
+        '404':
+          description: Long-term memory is not switched on for this deployment, or the caller has no memory with that id (the same answer for another user's id, so its existence is not revealed).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The query service failed with another error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The query service could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: The query service did not answer within 20 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /weftmem/entities:
+    get:
+      tags:
+        - Memory
+      summary: List entities named in memory
+      description: Read-only. The user and organization are taken from the caller's own token; nothing in the query string can name another person's memory. People, places and things named in the user's facts, most mentioned first.
+      operationId: listWeftmemEntities
+      x-pipeshub-sdk: false
+      security:
+        - bearerAuth: []
+        - oauth2: [conversation:read]
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive name match.
+          schema:
+            type: string
+            maxLength: 200
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        '200':
+          description: Entities
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WeftmemEntity'
+        '400':
+          $ref: '#/components/responses/XssRejected'
+        '401':
+          description: Missing, malformed or expired bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
+        '404':
+          description: Long-term memory is not switched on for this deployment. It is not an empty list, so that "nothing was remembered" is not confused with "memory is off".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: A query value is out of range or not one of the allowed values (for example `limit` above its maximum, or an unknown `status`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The query service failed with another error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The query service could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: The query service did not answer within 20 seconds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /weftmem/graph:
+    get:
+      tags:
+        - Memory
+      summary: Read the memory graph
+      description: Read-only. The user and organization are taken from the caller's own token; nothing in the query string can name another person's memory. Facts and observations as nodes, joined by shared entities and by what each observation rests on. When there are more than `limit` memories the newest are kept and `total_nodes` says how many there are.
+      operationId: getWeftmemGraph
+      x-pipeshub-sdk: false
+      security:
+        - bearerAuth: []
+        - oauth2: [conversation:read]
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 300
+            default: 300
+      responses:
+        '200':
+          description: Nodes and edges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WeftmemGraph'
+        '400':
+          $ref: '#/components/responses/XssRejected'
+        '401':
+          description: Missing, malformed or expired bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
+        '404':
+          description: Long-term memory is not switched on for this deployment. It is not an empty list, so that "nothing was remembered" is not confused with "memory is off".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: A query value is out of range or not one of the allowed values (for example `limit` above its maximum, or an unknown `status`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The query service failed with another error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The query service could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '504':
+          description: The query service did not answer within 20 seconds.
           content:
             application/json:
               schema:
