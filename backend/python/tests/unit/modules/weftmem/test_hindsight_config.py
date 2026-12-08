@@ -18,7 +18,10 @@ from pathlib import Path
 import pytest
 
 import app.modules.weftmem.vendor.hindsight as hindsight_vendor
-from app.modules.weftmem.adapters.hindsight_config import HindsightRetainConfig
+from app.modules.weftmem.adapters.hindsight_config import (
+    HindsightConsolidationConfig,
+    HindsightRetainConfig,
+)
 from app.modules.weftmem.adapters.hindsight_llm import OpenAICompatLLM
 
 VENDOR = Path(hindsight_vendor.__file__).parent
@@ -124,6 +127,12 @@ def test_unvendored_imports_sit_only_in_batch_api_functions() -> None:
             and top.name not in BATCH_API_FUNCTIONS
         )
     assert offenders == []
+
+
+def test_consolidation_semantic_dedup_defaults_match_upstream() -> None:
+    config = HindsightConsolidationConfig()
+    assert config.consolidation_dedup_threshold == 0.97
+    assert config.consolidation_dedup_top_k == 5
 
 
 def test_the_batch_api_is_switched_off_at_both_ends() -> None:

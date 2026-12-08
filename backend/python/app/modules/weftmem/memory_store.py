@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING
 from app.modules.weftmem.models import (
     Fact,
     FactStatus,
+    IngestJob,
     entity_expansion,
+    entity_key,
     is_unconsolidated,
     scope_owns,
     scope_visible,
@@ -21,7 +23,7 @@ from app.modules.weftmem.models import (
 from app.modules.weftmem.ports import OwnershipError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from app.modules.weftmem.models import Scope, Turn
 
@@ -35,6 +37,8 @@ class InMemoryMemoryStore:
         super().__init__()
         self._turns: dict[str, Turn] = {}
         self._facts: dict[str, Fact] = {}
+        self._ingest_jobs: dict[str, IngestJob] = {}
+        self._entity_names: dict[tuple[str, str, str | None, str], str] = {}
         # Reverse of `superseded_by`, so history is a walk, not a scan.
         self._predecessor: dict[str, str] = {}
         self._lock = asyncio.Lock()
@@ -137,6 +141,65 @@ class InMemoryMemoryStore:
                 _ = self._predecessor.pop(fact_id, None)
         return doomed
 
+    async def get_ingest_job(self, scope: Scope, job_id: str) -> IngestJob | None:
+        job = self._ingest_jobs.get(job_id)
+        return job if job is not None and scope_visible(job.scope, scope) else None
+
+    async def put_ingest_job(self, job: IngestJob) -> None:
+        async with self._lock:
+            existing = self._ingest_jobs.get(job.job_id)
+            if existing is not None and existing.scope != job.scope:
+                raise OwnershipError(job.job_id)
+            if existing is not None and existing.status == "completed":
+                return
+            self._ingest_jobs[job.job_id] = job
+
+    async def pending_ingest_jobs(self, scope: Scope, *, limit: int) -> list[IngestJob]:
+        jobs = [
+            job
+            for job in self._ingest_jobs.values()
+            if scope_owns(scope, job.scope)
+            and job.status in {"queued", "running", "failed"}
+            and job.attempts < 3
+        ]
+        jobs.sort(key=lambda job: (job.created_at, job.job_id))
+        return jobs[: max(limit, 0)]
+
+    async def update_ingest_job(self, job: IngestJob) -> None:
+        async with self._lock:
+            existing = self._ingest_jobs.get(job.job_id)
+            if existing is None or not scope_owns(job.scope, existing.scope):
+                raise KeyError(job.job_id)
+            self._ingest_jobs[job.job_id] = job
+
+    async def resolve_entity_names(
+        self, scope: Scope, names: Sequence[str]
+    ) -> dict[str, str]:
+        owner = (scope.org_id, scope.user_id, scope.agent_id)
+        keys = {entity_key(name) for name in names if entity_key(name)}
+        return {
+            key: canonical
+            for (
+                org_id,
+                user_id,
+                agent_id,
+                key,
+            ), canonical in self._entity_names.items()
+            if (org_id, user_id, agent_id) == owner and key in keys
+        }
+
+    async def remember_entity_names(
+        self, scope: Scope, aliases: Mapping[str, str]
+    ) -> None:
+        owner = (scope.org_id, scope.user_id, scope.agent_id)
+        async with self._lock:
+            for alias, canonical in aliases.items():
+                key = entity_key(alias)
+                if key:
+                    _ = self._entity_names.setdefault(
+                        (*owner, key), " ".join(canonical.split())
+                    )
+
     async def facts_by_entities(
         self, scope: Scope, entity_keys: Collection[str], *, per_entity_limit: int
     ) -> list[Fact]:
@@ -173,4 +236,22 @@ class InMemoryMemoryStore:
             for fact_id in fact_ids:
                 del self._facts[fact_id]
                 _ = self._predecessor.pop(fact_id, None)
+            for job_id in [
+                job_id
+                for job_id, job in self._ingest_jobs.items()
+                if scope_owns(scope, job.scope)
+            ]:
+                self._ingest_jobs.pop(job_id, None)
+            if scope.agent_id is None:
+                self._entity_names = {
+                    key: value
+                    for key, value in self._entity_names.items()
+                    if key[:2] != (scope.org_id, scope.user_id)
+                }
+            else:
+                self._entity_names = {
+                    key: value
+                    for key, value in self._entity_names.items()
+                    if key[:3] != (scope.org_id, scope.user_id, scope.agent_id)
+                }
         return turn_ids, fact_ids

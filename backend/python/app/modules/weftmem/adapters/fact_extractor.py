@@ -26,7 +26,10 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
-from app.modules.weftmem.adapters.entity_resolution import resolve_entities
+from app.modules.weftmem.adapters.entity_resolution import (
+    resolve_entities,
+    resolve_entities_across_batches,
+)
 from app.modules.weftmem.adapters.hindsight_config import HindsightRetainConfig
 from app.modules.weftmem.models import Fact, FactKind, RetainItem, Scope
 from app.modules.weftmem.vendor.hindsight.retain import fact_extraction
@@ -39,6 +42,7 @@ from app.modules.weftmem.vendor.hindsight.retain.types import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from app.modules.weftmem.ports import MemoryStore
     from app.modules.weftmem.vendor.hindsight.llm_interface import LLMInterface
 
 __all__ = ["FactExtractor"]
@@ -66,22 +70,39 @@ class FactExtractor:
         config: HindsightRetainConfig | None = None,
         *,
         now: datetime | None = None,
+        entity_store: MemoryStore | None = None,
     ) -> None:
         super().__init__()
         self._llm = llm
         self._config = config or HindsightRetainConfig()
         # Injectable only so tests can assert on a stable created_at.
         self._created_at = now or datetime.now(UTC)
+        self._entity_store = entity_store
+
+    def bind_entity_store(self, store: MemoryStore) -> None:
+        """Attach the engine's scoped registry after the extractor is built."""
+        self._entity_store = store
 
     async def extract(self, scope: Scope, items: Sequence[RetainItem]) -> list[Fact]:
         if not items:
             return []
         contents = [_retain_content(item, self._created_at) for item in items]
         result = await _extract_facts_from_contents(contents, self._llm, self._config)
-        return self._to_facts(scope, items, result)
+        entities = (
+            await resolve_entities_across_batches(
+                self._entity_store, scope, [fact.entities for fact in result.facts]
+            )
+            if self._entity_store is not None
+            else resolve_entities([fact.entities for fact in result.facts])
+        )
+        return self._to_facts(scope, items, result, entities)
 
     def _to_facts(
-        self, scope: Scope, items: Sequence[RetainItem], result: ExtractionResult
+        self,
+        scope: Scope,
+        items: Sequence[RetainItem],
+        result: ExtractionResult,
+        entities: Sequence[tuple[str, ...]],
     ) -> list[Fact]:
         # Upstream numbers chunks across the whole batch; a fact's id must not
         # depend on what else was in the batch, so chunks are renumbered within
@@ -104,9 +125,6 @@ class FactExtractor:
                 (_fact_id(scope, document_id, local_chunk, ordinal), local_chunk)
             )
 
-        # Intake and in-batch merge, as upstream's retain does before a name
-        # becomes an entity.
-        entities = resolve_entities([e.entities for e in result.facts])
         facts: list[Fact] = []
         kept = {index for index, e in enumerate(result.facts) if e.fact_text.strip()}
         for index, extracted in enumerate(result.facts):

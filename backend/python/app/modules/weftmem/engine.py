@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -99,6 +101,11 @@ class WeftMemEngine:
         # `retain` is unavailable.
         self._extractor = extractor
 
+    @property
+    def store(self) -> MemoryStore:
+        """System of record used by adapters that need the same scope registry."""
+        return self._store
+
     async def retain(
         self,
         scope: Scope,
@@ -177,7 +184,9 @@ class WeftMemEngine:
             if persisted is None:
                 continue
             if persisted != turn:
-                raise ValueError(f"backfill turn {turn.turn_id} differs from stored content")
+                raise ValueError(
+                    f"backfill turn {turn.turn_id} differs from stored content"
+                )
             if turn.role is Role.USER and turn.turn_id not in represented:
                 candidates.append(turn)
         items = [
@@ -195,9 +204,15 @@ class WeftMemEngine:
             return WriteAck(turn_ids=())
         ack = await self.retain(scope, items, extractor=extractor)
         return WriteAck(
-            turn_ids=tuple(turn_id for item in items for turn_id in item.source_turn_ids),
+            turn_ids=tuple(
+                turn_id for item in items for turn_id in item.source_turn_ids
+            ),
             fact_ids=ack.fact_ids,
         )
+
+    async def get_turns(self, scope: Scope, turn_ids: Sequence[str]) -> list[Turn]:
+        """Verbatim turns visible to `scope`, in request order."""
+        return await self._store.get_turns(scope, turn_ids)
 
     async def get_facts(self, scope: Scope, fact_ids: Sequence[str]) -> list[Fact]:
         """Facts and observations visible to `scope`, in request order."""
@@ -358,6 +373,8 @@ class WeftMemEngine:
             hits = _prefer_observations(hits)
         if query.fusion == "rrf":
             hits = await self._maybe_rerank(query, hits)
+            if query.combined_scoring:
+                hits = _apply_combined_scoring(hits)
         kept, used = _pack_by_kind(hits, query.max_tokens, self._fact_budget_share)
         if query.max_hits is not None and len(kept) > query.max_hits:
             # A count ceiling on top of the token budget: the budget answers
@@ -581,6 +598,44 @@ async def _no_facts() -> list[Fact]:
 
 async def _no_turns() -> list[Turn]:
     return []
+
+
+def _apply_combined_scoring(hits: list[RecallHit]) -> list[RecallHit]:
+    """Hindsight's cross-encoder × secondary-signal formula.
+
+    Upstream `search/reranking.py::apply_combined_scoring` normalizes the
+    cross-encoder score and multiplies by recency, temporal-proximity, and
+    proof-count boosts. Only reranked hits have a CE score; if any are missing,
+    keep the cross-encoder order rather than substituting RRF scores.
+    """
+    if not hits or any(hit.rerank_normalized is None for hit in hits):
+        return hits
+    now = datetime.now(UTC)
+    scored: list[tuple[float, int, RecallHit]] = []
+    for position, hit in enumerate(hits):
+        effective = hit.occurred_at
+        days_ago = (
+            max((now - effective).total_seconds() / 86400, 0.0) if effective else None
+        )
+        recency = max(0.1, 1.0 - days_ago / 365.0) if days_ago is not None else 0.5
+        recency = min(recency, 0.5) if effective is None else recency
+        temporal = 0.5
+        rerank_normalized = hit.rerank_normalized
+        if rerank_normalized is None:
+            return hits
+        proof_count = (
+            len(hit.source_fact_ids) if hit.item_type is ItemType.OBSERVATION else 1
+        )
+        proof_norm = min(1.0, max(0.0, 0.5 + math.log(max(proof_count, 1)) / 10.0))
+        recency_boost = 1.0 + 0.2 * (recency - 0.5)
+        temporal_boost = 1.0 + 0.2 * (temporal - 0.5)
+        proof_boost = 1.0 + 0.1 * (proof_norm - 0.5)
+        combined = rerank_normalized * recency_boost * temporal_boost * proof_boost
+        scored.append(
+            (combined, position, hit.model_copy(update={"combined_score": combined}))
+        )
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return [hit for _, _, hit in scored]
 
 
 def _is_fact_like(hit: RecallHit) -> bool:

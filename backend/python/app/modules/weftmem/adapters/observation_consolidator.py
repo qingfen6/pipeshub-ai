@@ -47,6 +47,7 @@ from zoneinfo import ZoneInfo
 from app.modules.weftmem.adapters.hindsight_config import HindsightConsolidationConfig
 from app.modules.weftmem.engine import estimate_tokens
 from app.modules.weftmem.models import (
+    Channel,
     Fact,
     FactKind,
     ItemType,
@@ -73,6 +74,12 @@ from app.modules.weftmem.vendor.hindsight.consolidation.consolidator import (
     _prompt_time,
     _UpdateAction,
 )
+from app.modules.weftmem.vendor.hindsight.consolidation.dedup import (
+    DEDUP_PROMPT,
+    DEDUP_TOP_K,
+    DedupDecision,
+    dedup_decision_from_response,
+)
 from app.modules.weftmem.vendor.hindsight.consolidation.prompts import (
     build_consolidation_input,
     build_consolidation_system_prompt,
@@ -90,12 +97,15 @@ if TYPE_CHECKING:
 
 __all__ = ["ConsolidationReport", "ObservationConsolidator"]
 
+
 logger = logging.getLogger(__name__)
 
 # Fixed, so the same facts concluding the same sentence give the same id: a pass
 # that stopped before marking its facts rewrites the observation it had written
 # instead of adding a second one.
 _OBSERVATION_NAMESPACE = uuid.UUID("3d7e2a1c-9b4f-5e68-a1c3-7f20d84b6e19")
+#: Upstream re-asks unaddressed facts at most twice, then gives a singleton its own call.
+_UNADDRESSED_REASKS = 2
 
 
 @dataclass(slots=True)
@@ -136,6 +146,14 @@ _build_observations: _ObservationsForLLM = cast(
 _duplicate_target: _DuplicateTarget = cast("_DuplicateTarget", _duplicate_create_target)
 
 
+def _handled_fact_ids(actions: _ConsolidationBatchResponse) -> set[str]:
+    """Facts explicitly consumed by a create/update, or explicitly skipped as chatter."""
+    handled = {skip.fact_id for skip in actions.skips}
+    for action in (*actions.creates, *actions.updates):
+        handled.update(action.source_fact_ids)
+    return handled
+
+
 @dataclass(slots=True)
 class _Pool:
     """The observations the batch's facts may touch, as the model is shown them."""
@@ -163,6 +181,7 @@ class ObservationConsolidator:
         self._now = now
         # Injectable so a test of the retry ladder does not wait out its backoff.
         self._sleep = sleep
+        self._unaddressed_attempts: dict[str, int] = {}
 
     async def run(self, scope: Scope) -> ConsolidationReport:
         """Read what is new for `scope`, up to one round's worth, and write what
@@ -198,7 +217,50 @@ class ObservationConsolidator:
                 )
                 report.failed += 1
             return
-        await self._apply(scope, batch, pool, actions, report)
+        handled = _handled_fact_ids(actions)
+        unaddressed = [fact for fact in batch if fact.fact_id not in handled]
+        if unaddressed:
+            # Upstream only treats an omission in a batch as an oversight. A
+            # singleton omission is the model's own judgement (chatter/no durable
+            # knowledge), so it is settled without another paid model call.
+            await self._apply(scope, batch, pool, actions, report, mark=handled)
+            if len(batch) == 1:
+                # Upstream treats a singleton omission as the model's implicit
+                # no-durable-knowledge verdict; only omissions from a larger
+                # response are considered likely oversights and re-asked.
+                await self._engine.mark_consolidated(scope, unaddressed, self._now())
+                self._unaddressed_attempts.pop(batch[0].fact_id, None)
+                return
+            first: list[Fact] = []
+            again: list[Fact] = []
+            exhausted: list[Fact] = []
+            for fact in unaddressed:
+                attempts = self._unaddressed_attempts.get(fact.fact_id, 0) + 1
+                self._unaddressed_attempts[fact.fact_id] = attempts
+                if attempts == 1:
+                    first.append(fact)
+                elif attempts <= _UNADDRESSED_REASKS:
+                    again.append(fact)
+                else:
+                    exhausted.append(fact)
+            if first:
+                # First re-ask together; facts omitted again are split to
+                # singletons by the next pass, matching upstream's queue.
+                await self._consolidate(scope, first, report)
+            for fact in again:
+                await self._consolidate(scope, [fact], report)
+            if exhausted:
+                logger.warning(
+                    "weftmem consolidation: %d facts still unaddressed after %d re-asks; "
+                    "marking them settled",
+                    len(exhausted),
+                    _UNADDRESSED_REASKS,
+                )
+                await self._engine.mark_consolidated(scope, exhausted, self._now())
+                for fact in exhausted:
+                    self._unaddressed_attempts.pop(fact.fact_id, None)
+            return
+        await self._apply(scope, batch, pool, actions, report, mark=handled)
 
     # -- step 1: the observations each fact may touch ---------------------------
 
@@ -419,6 +481,8 @@ class ObservationConsolidator:
         pool: _Pool,
         actions: _ConsolidationBatchResponse,
         report: ConsolidationReport,
+        *,
+        mark: set[str] | None = None,
     ) -> None:
         by_id = {f.fact_id: f for f in batch}
         # An observation closed by an update is replaced by a successor with a
@@ -449,7 +513,7 @@ class ObservationConsolidator:
         shown = {_norm_obs_text(o.text): _view(o) for o in pool.observations.values()}
         update_texts = {_norm_obs_text(u.text) for u in actions.updates if u.text}
         for create in actions.creates:
-            if await self._create(scope, create, by_id, shown, update_texts):
+            if await self._create(scope, create, by_id, shown, update_texts, report):
                 report.created += 1
 
         # After the response's own updates, so the survivor is extended as
@@ -460,7 +524,11 @@ class ObservationConsolidator:
         # The response consumed these facts, whatever it did with them: marked in
         # the same pass as the observations that carry them, so a fact is read
         # once.
-        await self._engine.mark_consolidated(scope, batch, self._now())
+        marked = [fact for fact in batch if mark is None or fact.fact_id in mark]
+        if marked:
+            await self._engine.mark_consolidated(scope, marked, self._now())
+        for fact in marked:
+            self._unaddressed_attempts.pop(fact.fact_id, None)
 
     async def _update(
         self,
@@ -502,6 +570,7 @@ class ObservationConsolidator:
         by_id: dict[str, Fact],
         shown: dict[str, _View],
         update_texts: set[str],
+        report: ConsolidationReport,
     ) -> bool:
         if not create.text.strip():
             logger.warning("weftmem consolidation: discarded a create with no text")
@@ -510,18 +579,98 @@ class ObservationConsolidator:
         if not sources:
             logger.warning("weftmem consolidation: a create cites no fact of the batch")
             return False
-        # An exact-text match with an observation the model was shown, or with an
-        # update in this response, loses nothing when dropped.
+        # Exact text is already an unambiguous duplicate and costs no extra call.
         twin = _duplicate_target(create.text, shown, update_texts)
         if twin is not None:
-            logger.warning(
-                "weftmem consolidation: dropped a duplicate create (%s)", twin
+            logger.info(
+                "weftmem consolidation: exact duplicate create matched %s", twin
             )
             return False
+        nearest = await self._semantic_observation(create.text, scope)
+        if nearest is not None:
+            observation, decision = nearest
+            if decision["action"] == "merge":
+                successor = self._observation(
+                    scope,
+                    text=decision["text"] or observation.text,
+                    sources=sources,
+                    earlier=observation,
+                )
+                if successor.fact_id != observation.fact_id:
+                    await self._engine.replace_fact(
+                        scope, observation.fact_id, successor
+                    )
+                    report.updated += 1
+                return False
         _ = await self._engine.write_facts(
             [self._observation(scope, text=create.text, sources=sources)]
         )
         return True
+
+    async def _semantic_observation(
+        self, text: str, scope: Scope
+    ) -> tuple[Fact, dict[str, str]] | None:
+        """Probe the closest stored observations, then ask upstream's focused
+        merge-or-keep question for a candidate at the semantic threshold.
+        Search/model failures fail open to a normal create."""
+        if self._config.consolidation_dedup_threshold >= 1.0:
+            return None
+        if not 0.0 <= self._config.consolidation_dedup_threshold <= 1.0:
+            logger.warning(
+                "weftmem semantic dedup threshold is outside [0, 1]; skipping"
+            )
+            return None
+        dense = self._engine._channels.get(Channel.DENSE)
+        if dense is None:
+            return None
+        try:
+            ranked = await dense.search(
+                scope,
+                text,
+                limit=min(self._config.consolidation_dedup_top_k, DEDUP_TOP_K),
+                item_types=frozenset({ItemType.OBSERVATION}),
+            )
+        except Exception as exc:
+            logger.warning("weftmem semantic dedup probe skipped: %r", exc)
+            return None
+        qualified = [
+            hit
+            for hit in ranked
+            if hit.score >= self._config.consolidation_dedup_threshold
+        ]
+        if not qualified:
+            return None
+        candidates = await self._engine.get_facts(
+            scope, [hit.item_id for hit in qualified]
+        )
+        by_id = {fact.fact_id: fact for fact in candidates}
+        for hit in qualified:
+            observation = by_id.get(hit.item_id)
+            if observation is None:
+                continue
+            try:
+                response = await self._llm.call(
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": DEDUP_PROMPT.format(
+                                new=text, existing=observation.text
+                            ),
+                        }
+                    ],
+                    response_format=DedupDecision,
+                    temperature=self._config.llm_temperature_consolidation,
+                    scope="consolidation_dedup",
+                )
+                decision = dedup_decision_from_response(response.content)
+                return observation, {
+                    "action": decision.action,
+                    "text": decision.text.strip(),
+                }
+            except Exception as exc:
+                logger.warning("weftmem semantic dedup adjudication skipped: %r", exc)
+                return None
+        return None
 
     async def _fold(
         self,

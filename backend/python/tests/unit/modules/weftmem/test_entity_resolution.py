@@ -11,7 +11,10 @@ import logging
 from typing import TYPE_CHECKING
 
 from app.modules.weftmem.adapters import entity_resolution
-from app.modules.weftmem.adapters.entity_resolution import resolve_entities
+from app.modules.weftmem.adapters.entity_resolution import (
+    resolve_entities,
+    resolve_entities_across_batches,
+)
 from app.modules.weftmem.models import entity_key
 
 if TYPE_CHECKING:
@@ -84,3 +87,23 @@ def test_entity_key_is_case_and_whitespace() -> None:
     assert entity_key("Mock  Turtle") == entity_key("mock turtle")
     assert entity_key(" Nate ") == "nate"
     assert entity_key("Straße") == entity_key("STRASSE")
+
+
+async def test_registry_reuses_entity_across_batches_and_preserves_scope() -> None:
+    from app.modules.weftmem.memory_store import InMemoryMemoryStore
+    from app.modules.weftmem.models import Scope
+
+    store = InMemoryMemoryStore()
+    first = await resolve_entities_across_batches(
+        store, Scope(org_id="org", user_id="u"), [["Nate Smith", "turtles"]]
+    )
+    second = await resolve_entities_across_batches(
+        store, Scope(org_id="org", user_id="u"), [["nate smith", "Turtles"]]
+    )
+    other = await resolve_entities_across_batches(
+        store, Scope(org_id="org", user_id="other"), [["NATE SMITH"]]
+    )
+
+    assert first == [("Nate Smith", "turtles")]
+    assert second == [("Nate Smith", "turtles")]
+    assert other == [("NATE SMITH",)]

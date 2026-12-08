@@ -143,8 +143,28 @@ Still not copied: ``_consolidate_batch_with_llm`` (its prompt assembly is
 reproduced in the adapter, line for line, without the metrics, the prompt cache
 and the triage), ``_process_memory_batch`` and ``_run_consolidation_job`` (the
 flow is the adapter's, against the engine instead of PostgreSQL), the
-``_apply_*`` writers, ``_dedup_adjudicate`` and the second ask for facts a
-response left unaddressed (``_run_consolidation_job``, ~2214-2234).
+``_apply_*`` writers and ``_append_observation_history``. The semantic
+observation decision and bounded re-ask for omitted batch facts are ported in
+the adapter; see the 2026-12-04 addendum below.
+
+Observation dedup and unaddressed-fact re-ask (2026-12-04)
+----------------------------------------------------------
+The pure response schema, focused merge-or-keep prompt, parser and Top-K
+constant are copied from upstream ``engine/consolidation/consolidator.py`` at
+c828c7e, lines 168-220 (``_DEDUP_TOP_K``, ``_DedupDecision``,
+``_dedup_decision_from_response`` and ``_DEDUP_PROMPT``), to
+``consolidation/dedup.py``. The storage-backed nearest-neighbour query and fold
+are not copied: the adapter probes its dense ``SearchIndex`` over observations
+and uses the engine's ``replace_fact``. Product Qdrant uses cosine distance and
+the provider returns cosine similarity, so upstream's 0.97 threshold has the
+same units. With no dense index there is no extra LLM call.
+
+The re-ask control flow follows upstream ``consolidator.py`` lines 2211-2234:
+valid batch actions apply first; facts omitted from a multi-fact response are
+re-asked together. A singleton omission is settled as the model's implicit
+no-durable-knowledge judgment; explicit ``kind=momentary`` uses the vendored
+``skips`` action. Observation-history persistence remains unimplemented; closed
+fact versions remain available through the existing history chain.
 
 Entity naming (entity_resolver, retain/entity_processing)
 --------------------------------------------------------

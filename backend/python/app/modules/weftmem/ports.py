@@ -14,10 +14,11 @@ from datetime import datetime  # noqa: TC003 - dataclass field type
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from app.modules.weftmem.models import (
         Fact,
+        IngestJob,
         ItemType,
         RecallHit,
         RetainItem,
@@ -95,6 +96,36 @@ class MemoryStore(Protocol):
         actually deleted, so the caller can cascade to every index; ids that do
         not exist or belong to someone else are skipped. Hindsight's
         `delete_observation`: a retired belief is removed, not versioned."""
+        ...
+
+    async def get_ingest_job(self, scope: Scope, job_id: str) -> IngestJob | None:
+        """Read a job only when it belongs to the requested scope."""
+        ...
+
+    async def put_ingest_job(self, job: IngestJob) -> None:
+        """Persist/update a stable extraction job; writes are idempotent by job_id."""
+        ...
+
+    async def pending_ingest_jobs(self, scope: Scope, *, limit: int) -> list[IngestJob]:
+        """Queued/running jobs owned by the scope, oldest first."""
+        ...
+
+    async def update_ingest_job(self, job: IngestJob) -> None:
+        """Persist the job's latest state and retry count."""
+        ...
+
+    async def resolve_entity_names(
+        self, scope: Scope, names: Sequence[str]
+    ) -> dict[str, str]:
+        """Cross-batch canonical names for a scoped entity registry. Keys and returned
+        names are normalized/canonical spellings; absent keys are not returned."""
+        ...
+
+    async def remember_entity_names(
+        self, scope: Scope, aliases: Mapping[str, str]
+    ) -> None:
+        """Remember alias-key -> canonical-name mappings without overwriting an
+        alias another batch already established for the same user."""
         ...
 
     async def facts_by_entities(

@@ -94,6 +94,8 @@ class Neo4jLabel(Enum):
     # must not depend on the host's collection enum.
     WEFTMEM_TURNS = "WeftmemTurn"
     WEFTMEM_FACTS = "WeftmemFact"
+    WEFTMEM_ENTITIES = "WeftmemEntity"
+    WEFTMEM_INGEST_JOBS = "WeftmemIngestJob"
 
 
 class Neo4jRelationshipType(Enum):
@@ -202,6 +204,8 @@ COLLECTION_TO_LABEL: dict[str, str] = {
     # the id-uniqueness constraint is never created for the collection.
     "weftmem_turns": Neo4jLabel.WEFTMEM_TURNS.value,
     "weftmem_facts": Neo4jLabel.WEFTMEM_FACTS.value,
+    "weftmem_entities": Neo4jLabel.WEFTMEM_ENTITIES.value,
+    "weftmem_ingest_jobs": Neo4jLabel.WEFTMEM_INGEST_JOBS.value,
 }
 
 # Mapping from ArangoDB edge collections to Neo4j relationship types

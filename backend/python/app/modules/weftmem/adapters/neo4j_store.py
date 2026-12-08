@@ -8,14 +8,17 @@ both retire the same fact.
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.modules.weftmem.models import (
     Fact,
     FactStatus,
+    IngestJob,
     Scope,
     Turn,
     entity_expansion,
+    entity_key,
     is_unconsolidated,
     scope_owns,
     scope_visible,
@@ -23,7 +26,7 @@ from app.modules.weftmem.models import (
 from app.modules.weftmem.ports import OwnershipError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from app.services.graph_db.interface.graph_db_provider import IGraphDBProvider
 
@@ -31,6 +34,8 @@ __all__ = ["GraphStoreError", "Neo4jMemoryStore"]
 
 TURNS = "weftmem_turns"
 FACTS = "weftmem_facts"
+ENTITIES = "weftmem_entities"
+INGEST_JOBS = "weftmem_ingest_jobs"
 
 _CURRENT = frozenset({FactStatus.ACTIVE.value, FactStatus.CONFLICTED.value})
 
@@ -68,6 +73,13 @@ class _Graph(Protocol):
         *,
         raise_on_error: bool = False,
     ) -> list[dict[str, Any]]: ...
+
+    async def ensure_nodes(
+        self,
+        nodes: list[dict[str, Any]],
+        collection: str,
+        transaction: str | None = None,
+    ) -> None: ...
 
     async def get_nodes_by_filters(
         self,
@@ -223,6 +235,99 @@ class Neo4jMemoryStore:
         await self._delete(FACTS, doomed)
         return doomed
 
+    async def get_ingest_job(self, scope: Scope, job_id: str) -> IngestJob | None:
+        found = await self._by_ids(INGEST_JOBS, [job_id])
+        node = found.get(job_id)
+        if node is None or not scope_visible(_scope_of(node), scope):
+            return None
+        return _job_from_node(node)
+
+    async def put_ingest_job(self, job: IngestJob) -> None:
+        existing = await self.get_ingest_job(job.scope, job.job_id)
+        if existing is not None and existing.status == "completed":
+            return
+        # Scope is stored flat: the provider cannot keep a nested map as a
+        # property and would turn it into a JSON string.
+        node = {
+            **job.model_dump(mode="json", exclude={"scope"}),
+            "id": job.job_id,
+            "org_id": job.scope.org_id,
+            "user_id": job.scope.user_id,
+            "agent_id": job.scope.agent_id,
+            "turn_ids": list(job.turn_ids),
+        }
+        await self._upsert(INGEST_JOBS, [node])
+
+    async def pending_ingest_jobs(self, scope: Scope, *, limit: int) -> list[IngestJob]:
+        rows = await self._owned_rows(INGEST_JOBS, scope)
+        rows = [
+            row
+            for row in rows
+            if row.get("status") in {"queued", "running", "failed"}
+            and int(row.get("attempts", 0)) < 3
+        ]
+        rows.sort(
+            key=lambda row: (str(row.get("created_at", "")), str(row.get("id", "")))
+        )
+        return [_job_from_node(row) for row in rows[: max(limit, 0)]]
+
+    async def update_ingest_job(self, job: IngestJob) -> None:
+        await self.put_ingest_job(job)
+
+    async def resolve_entity_names(
+        self, scope: Scope, names: Sequence[str]
+    ) -> dict[str, str]:
+        keys = sorted({entity_key(name) for name in names if entity_key(name)})
+        if not keys:
+            return {}
+        try:
+            rows = await self._graph.get_nodes_by_field_in(
+                ENTITIES,
+                "entity_key",
+                keys,
+                transaction=None,
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            raise GraphStoreError("reading weftmem entities failed") from exc
+        return {
+            str(row["entity_key"]): str(row["canonical_name"])
+            for row in rows
+            if row.get("org_id") == scope.org_id
+            and row.get("user_id") == scope.user_id
+            and row.get("entity_key") is not None
+            and row.get("canonical_name") is not None
+        }
+
+    async def remember_entity_names(
+        self, scope: Scope, aliases: Mapping[str, str]
+    ) -> None:
+        # Canonical entity names are shared at user scope, just like facts with
+        # agent_id=None; an agent-private fact may resolve to the same person.
+        owner = f"{scope.org_id}/{scope.user_id}"
+        nodes: list[dict[str, Any]] = []
+        for alias, canonical in aliases.items():
+            key = entity_key(alias)
+            if not key:
+                continue
+            digest = hashlib.sha256(f"{owner}/{key}".encode()).hexdigest()
+            nodes.append(
+                {
+                    "id": f"weftmem-entity-{digest}",
+                    "org_id": scope.org_id,
+                    "user_id": scope.user_id,
+                    "agent_id": None,
+                    "entity_key": key,
+                    "canonical_name": " ".join(canonical.split()),
+                }
+            )
+        if not nodes:
+            return
+        try:
+            await self._graph.ensure_nodes(nodes, ENTITIES)
+        except Exception as exc:
+            raise GraphStoreError("writing weftmem entities failed") from exc
+
     async def facts_by_entities(
         self, scope: Scope, entity_keys: Collection[str], *, per_entity_limit: int
     ) -> list[Fact]:
@@ -260,6 +365,10 @@ class Neo4jMemoryStore:
         fact_ids = await self._owned_ids(FACTS, scope, "fact_id")
         await self._delete(TURNS, turn_ids)
         await self._delete(FACTS, fact_ids)
+        entity_rows = await self._owned_rows(ENTITIES, scope)
+        await self._delete(ENTITIES, [str(row["id"]) for row in entity_rows])
+        job_rows = await self._owned_rows(INGEST_JOBS, scope)
+        await self._delete(INGEST_JOBS, [str(row["id"]) for row in job_rows])
         return turn_ids, fact_ids
 
     async def _by_ids(
@@ -339,6 +448,12 @@ def _turn_from_node(node: dict[str, Any]) -> Turn:
 
 def _fact_from_node(node: dict[str, Any]) -> Fact:
     return Fact.model_validate({**node, "scope": _scope_of(node)})
+
+
+def _job_from_node(node: dict[str, Any]) -> IngestJob:
+    # A node written by an earlier build still carries a stringified `scope`;
+    # the flat fields are authoritative either way.
+    return IngestJob.model_validate({**node, "scope": _scope_of(node)})
 
 
 def _scope_fields(scope: Scope) -> dict[str, Any]:

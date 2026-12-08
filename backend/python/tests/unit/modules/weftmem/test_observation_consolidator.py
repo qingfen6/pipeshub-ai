@@ -11,7 +11,7 @@ import json
 import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
@@ -33,7 +33,9 @@ from app.modules.weftmem.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from app.modules.weftmem.ports import IndexedItem, IndexHit
 
 SCOPE = Scope(org_id="org", user_id="user")
 OTHER = Scope(org_id="org", user_id="other")
@@ -241,6 +243,162 @@ async def test_a_momentary_fact_records_nothing_and_is_not_read_again() -> None:
     assert report.created == 0
     assert await _observations(engine) == []
     assert (await consolidator.run(SCOPE)).facts_read == 0
+
+
+async def test_a_batch_unaddressed_fact_is_reasked_after_valid_actions_apply() -> None:
+    engine = _engine()
+    await _two_walks(engine)
+    calls: list[int] = []
+
+    def answer(prompt: _Prompt) -> dict[str, Any]:
+        calls.append(len(prompt.facts))
+        if len(calls) == 1:
+            return {"facts": [_decision("F1", new=["Two walks."])]}
+        return {"facts": [_decision("F1", new=["Another walk."])]}
+
+    report = await _consolidator(engine, _Model(answer)).run(SCOPE)
+
+    _, facts = await engine._store.owned(SCOPE)  # pyright: ignore[reportPrivateUsage]
+    observations = [
+        f
+        for f in facts
+        if f.kind is FactKind.OBSERVATION and f.status is FactStatus.ACTIVE
+    ]
+    assert calls == [2, 1]
+    assert {o.text for o in observations} == {"Two walks.", "Another walk."}
+    assert report.created == 2
+    assert await engine.pending_consolidation(SCOPE, limit=10) == []
+
+
+async def test_a_singleton_unaddressed_fact_is_settled_without_another_call() -> None:
+    engine = _engine()
+    _ = await engine.write_facts([_walk(1, WALK_1, "t1")])
+    calls = 0
+
+    def omit(_prompt: _Prompt) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"facts": []}
+
+    model = _Model(omit)
+    consolidator = _consolidator(engine, model)
+
+    first = await consolidator.run(SCOPE)
+    assert first.facts_read == 1
+    assert len(model.prompts) == 1
+    assert first.failed == 0
+    assert await engine.pending_consolidation(SCOPE, limit=5) == []
+
+
+async def test_a_momentary_skip_is_an_explicitly_handled_decision() -> None:
+    engine = _engine()
+    await _two_walks(engine)
+    model = _Model(
+        lambda prompt: {
+            "facts": [_decision(alias, kind="momentary") for alias in prompt.facts]
+        }
+    )
+
+    report = await _consolidator(engine, model).run(SCOPE)
+
+    assert report.failed == 0
+    assert await engine.pending_consolidation(SCOPE, limit=10) == []
+    assert await _observations(engine) == []
+
+
+class _DenseProbe:
+    def __init__(self, score: float) -> None:
+        self.score = score
+        self.calls = 0
+
+    async def search(
+        self,
+        scope: Scope,
+        query: str,
+        *,
+        limit: int,
+        item_types: frozenset[ItemType],
+        as_of: datetime | None = None,
+    ) -> list[IndexHit]:
+        from app.modules.weftmem.ports import IndexHit
+
+        self.calls += 1
+        return [IndexHit(ItemType.OBSERVATION, "old-observation", self.score)]
+
+    async def upsert(self, items: Sequence[IndexedItem]) -> None:
+        return None
+
+    async def delete(self, scope: Scope, item_ids: Sequence[str]) -> None:
+        return None
+
+
+async def test_semantic_duplicate_observation_is_adjudicated_and_merged() -> None:
+
+    engine = _engine()
+    old = Fact(
+        fact_id="old-observation",
+        scope=SCOPE,
+        kind=FactKind.OBSERVATION,
+        text="Nate enjoys taking his turtles for walks.",
+        created_at=NOW,
+        source_turn_ids=("t0",),
+        source_fact_ids=("old-source",),
+    )
+    _ = await engine.write_facts([old])
+    _ = await engine.write_facts([_walk(1, WALK_1, "t1")])
+    dense = _DenseProbe(0.99)
+    engine._channels[Channel.DENSE] = dense  # pyright: ignore[reportPrivateUsage]
+
+    class _DedupModel(_Model):
+        @override
+        async def call(self, **kwargs: Any) -> Any:
+            content = kwargs["messages"][0]["content"]
+            if "[EXISTING]" in content:
+                return SimpleNamespace(
+                    content={
+                        "action": "merge",
+                        "text": "Nate enjoys walking his turtles twice.",
+                    }
+                )
+            return await super().call(**kwargs)
+
+    model = _DedupModel(
+        lambda _p: {
+            "facts": [_decision("F1", new=["Nate enjoys walking his turtles twice."])]
+        }
+    )
+    report = await _consolidator(engine, model).run(SCOPE)
+
+    # The first call is the ordinary relation search; the second is the
+    # observation-anchored dense dedup probe.
+    assert dense.calls == 2
+    assert report.created == 0
+    assert report.updated == 1
+    history = await engine._store.owned(SCOPE)  # pyright: ignore[reportPrivateUsage]
+    observations = [
+        f
+        for f in history[1]
+        if f.kind is FactKind.OBSERVATION and f.status is FactStatus.ACTIVE
+    ]
+    assert len(observations) == 1
+    assert observations[0].text == "Nate enjoys walking his turtles twice."
+    assert set(observations[0].source_fact_ids) == {"old-source", "walk-1"}
+
+
+async def test_semantic_observation_below_threshold_does_not_call_dedup_llm() -> None:
+    engine = _engine()
+    await engine.write_facts([_walk(1, WALK_1, "t1")])
+    dense = _DenseProbe(0.5)
+    engine._channels[Channel.DENSE] = dense  # pyright: ignore[reportPrivateUsage]
+    model = _Model(
+        lambda prompt: {"facts": [_decision("F1", new=["A distinct observation."])]}
+    )
+
+    report = await _consolidator(engine, model).run(SCOPE)
+
+    assert dense.calls == 2
+    assert report.created == 1
+    assert len(model.prompts) == 1
 
 
 async def test_a_create_that_repeats_a_shown_observation_is_dropped() -> None:
@@ -510,7 +668,8 @@ class _PoisonedModel(_Model):
             ]
         }
 
-    async def call(self, **kwargs: Any) -> Any:  # noqa: ANN401
+    @override
+    async def call(self, **kwargs: Any) -> Any:
         user = str(kwargs["messages"][1]["content"])
         self.prompts.append(_Prompt(user))
         if self._poison in user:
@@ -551,7 +710,8 @@ async def test_a_transport_failure_is_retried_with_backoff_then_gives_up() -> No
         pauses.append(seconds)
 
     class _Down(_Model):
-        async def call(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        @override
+        async def call(self, **kwargs: Any) -> Any:
             self.prompts.append(_Prompt(str(kwargs["messages"][1]["content"])))
             raise ConnectionError("model unavailable")
 
@@ -574,7 +734,8 @@ async def test_an_authorisation_failure_is_not_a_batch_failure() -> None:
         status_code = 403
 
     class _Denied(_Model):
-        async def call(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        @override
+        async def call(self, **kwargs: Any) -> Any:
             raise _Forbidden
 
     with pytest.raises(_Forbidden):

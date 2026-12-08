@@ -13,11 +13,10 @@ before a name becomes an entity, and this does the same two:
    each cluster takes its most-mentioned (then shortest) spelling. The word check
    is what keeps "Dr John Richardson" and "Dr Jane Richardson" apart.
 
-What upstream does next -- look each name up in the bank's entity table with
-pg_trgm and co-occurrence statistics -- needs an entity store we do not have, so
-a name is resolved against the names of its own batch and not against what an
-earlier batch wrote. `models.entity_key` (case and whitespace) is what later
-batches are matched on.
+After the in-batch pass, the async resolver below consults a small user-scoped
+canonical-name registry through `MemoryStore`. This uses exact normalized alias
+keys rather than upstream's pg_trgm/co-occurrence registry; those SQL scores
+remain unported.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from app.modules.weftmem.models import entity_key
 from app.modules.weftmem.vendor.hindsight.entity_resolver import (
     _cluster_new_entity_names,
     _find_intrabatch_similar_pairs,
@@ -36,6 +36,9 @@ from app.modules.weftmem.vendor.hindsight.retain.entity_processing import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from app.modules.weftmem.models import Scope
+    from app.modules.weftmem.ports import MemoryStore
 
 __all__ = ["INTRABATCH_MERGE_SIMILARITY", "INTRABATCH_MAX_NAMES", "resolve_entities"]
 
@@ -70,6 +73,53 @@ def resolve_entities(
                 merged.append(chosen)
         resolved.append(tuple(merged))
     return resolved
+
+
+async def resolve_entities_across_batches(
+    store: MemoryStore,
+    scope: Scope,
+    entities_per_fact: Sequence[Sequence[str]],
+) -> list[tuple[str, ...]]:
+    """Apply Hindsight's in-batch merge, then reuse the scoped registry's
+    canonical spelling across batches. New aliases are registered with
+    ensure-only semantics so a concurrent earlier batch keeps its spelling.
+    """
+    cleaned = [
+        store_entity_names([{"text": name} for name in names])
+        for names in entities_per_fact
+    ]
+    in_batch_map = _canonical_by_lower([name for names in cleaned for name in names])
+    in_batch = resolve_entities(cleaned)
+    aliases = list(dict.fromkeys(name for names in cleaned for name in names))
+    batch_names = [in_batch_map.get(name.lower(), name) for name in aliases]
+    existing = await store.resolve_entity_names(scope, [*aliases, *batch_names])
+    remembered: dict[str, str] = {}
+    for raw, batch_name in zip(aliases, batch_names, strict=True):
+        canonical = existing.get(
+            entity_key(raw), existing.get(entity_key(batch_name), batch_name)
+        )
+        remembered.setdefault(raw, canonical)
+        remembered.setdefault(batch_name, canonical)
+        remembered.setdefault(canonical, canonical)
+    if remembered:
+        await store.remember_entity_names(scope, remembered)
+    # Read once more after ensure-only writes: if concurrent batches first
+    # encountered one alias, their stored spelling wins consistently.
+    persisted = await store.resolve_entity_names(scope, [*aliases, *batch_names])
+    result: list[tuple[str, ...]] = []
+    for raw_names, resolved_names in zip(cleaned, in_batch, strict=True):
+        final: list[str] = []
+        seen: set[str] = set()
+        for raw, batch_name in zip(raw_names, resolved_names, strict=True):
+            canonical = persisted.get(
+                entity_key(raw), persisted.get(entity_key(batch_name), batch_name)
+            )
+            key = entity_key(canonical)
+            if key and key not in seen:
+                seen.add(key)
+                final.append(canonical)
+        result.append(tuple(final))
+    return result
 
 
 def _canonical_by_lower(mentions: Sequence[str]) -> dict[str, str]:

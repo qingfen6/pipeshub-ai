@@ -316,6 +316,9 @@ class RecallQuery(BaseModel):
     #: that is first in one channel and absent from the rest down below the
     #: budget.
     fusion: Literal["rrf", "interleave"] = "rrf"
+    # Apply Hindsight's CE × recency × temporal × proof-count formula when
+    # rerank scores are available; off preserves CE-only order.
+    combined_scoring: bool = False
     #: Drop the facts an observation in the result already rests on, and give
     #: their room to the next-best results.
     prefer_observations: bool = False
@@ -339,6 +342,11 @@ class RecallHit(BaseModel):
     score: float
     # 1-based rank per channel that returned the item; absent = not found by it.
     ranks: Mapping[Channel, int] = Field(default_factory=lambda: MappingProxyType({}))
+    # Optional raw cross-encoder score and its [0, 1] relevance normalization.
+    # None when reranking is off or its provider supplies no score.
+    rerank_score: float | None = None
+    rerank_normalized: float | None = None
+    combined_score: float | None = None
     occurred_at: datetime | None = None
     # Who said it, so a rendered note can tell the user's words from the
     # assistant's; the same text means different things from each.
@@ -441,13 +449,26 @@ class WriteAck(BaseModel):
 
 
 class IngestJob(BaseModel):
-    """Background work for turns already stored: index, embed, extract."""
+    """Durable retain work for turns already stored.
+
+    The job is deliberately small: the turns are the source of truth, while the
+    job records enough metadata to replay extraction after a process restart.
+    """
 
     model_config = ConfigDict(frozen=True)
 
     job_id: str = Field(min_length=1)
     scope: Scope
     turn_ids: tuple[str, ...] = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    mode: Literal["user", "exchange"] = "user"
+    status: Literal["queued", "running", "completed", "failed"] = "queued"
+    attempts: int = Field(default=0, ge=0)
+    error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    _aware = field_validator("created_at", "updated_at")(_require_aware)
 
 
 class RebuildReport(BaseModel):

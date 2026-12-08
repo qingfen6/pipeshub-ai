@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -44,18 +45,38 @@ class CrossEncoderReranker:
     async def rerank(
         self, query: str, hits: Sequence[RecallHit], *, top_n: int
     ) -> list[RecallHit]:
-        """Best `top_n` hits for `query`, keeping fused order as the tie-break."""
-        if len(hits) <= top_n or not query.strip():
+        """Best `top_n` hits for `query`, keeping fused order as the tie-break.
+
+        Always scores: a list no longer than `top_n` is still reordered, since a
+        caller with a large `top_n` (a big token budget) wants the ordering, not
+        a silent passthrough."""
+        if not hits or not query.strip():
             return list(hits)
         model = await self._get_model()
         pairs = [(query, hit.text) for hit in hits]
         scores: Any = await asyncio.to_thread(
             model.predict, pairs, batch_size=self._batch_size
         )
-        order = sorted(
-            range(len(hits)), key=lambda index: (-float(scores[index]), index)
+        raw = [float(scores[index]) for index in range(len(hits))]
+        raw = [score if math.isfinite(score) else 0.0 for score in raw]
+        calibrated = bool(raw) and min(raw) >= 0.0 and max(raw) <= 1.0
+        normalized = (
+            raw
+            if calibrated
+            else [
+                1.0 / (1.0 + math.exp(-max(min(score, 80.0), -80.0))) for score in raw
+            ]
         )
-        return [hits[index] for index in order[:top_n]]
+        order = sorted(range(len(hits)), key=lambda index: (-raw[index], index))
+        return [
+            hits[index].model_copy(
+                update={
+                    "rerank_score": raw[index],
+                    "rerank_normalized": normalized[index],
+                }
+            )
+            for index in order[:top_n]
+        ]
 
     async def _get_model(self) -> Any:  # noqa: ANN401 - third-party model, no stubs
         async with self._lock:

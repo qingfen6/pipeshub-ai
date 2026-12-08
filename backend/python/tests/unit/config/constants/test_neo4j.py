@@ -109,9 +109,11 @@ class TestNeo4jLabel:
     def test_weftmem_labels(self) -> None:
         assert Neo4jLabel.WEFTMEM_TURNS.value == "WeftmemTurn"
         assert Neo4jLabel.WEFTMEM_FACTS.value == "WeftmemFact"
+        assert Neo4jLabel.WEFTMEM_ENTITIES.value == "WeftmemEntity"
+        assert Neo4jLabel.WEFTMEM_INGEST_JOBS.value == "WeftmemIngestJob"
 
     def test_total_member_count(self) -> None:
-        assert len(Neo4jLabel) == 53
+        assert len(Neo4jLabel) == 55
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +214,8 @@ class TestCollectionToLabelMapping:
             (CollectionNames.AGENT_SKILL_CANDIDATES.value, Neo4jLabel.AGENT_SKILL_CANDIDATES.value),
             ("weftmem_turns", Neo4jLabel.WEFTMEM_TURNS.value),
             ("weftmem_facts", Neo4jLabel.WEFTMEM_FACTS.value),
+            ("weftmem_entities", Neo4jLabel.WEFTMEM_ENTITIES.value),
+            ("weftmem_ingest_jobs", Neo4jLabel.WEFTMEM_INGEST_JOBS.value),
         ]
         for arango_key, neo4j_label in expected_pairs:
             assert COLLECTION_TO_LABEL[arango_key] == neo4j_label, (
@@ -220,7 +224,7 @@ class TestCollectionToLabelMapping:
             )
 
     def test_mapping_size(self) -> None:
-        assert len(COLLECTION_TO_LABEL) == 53
+        assert len(COLLECTION_TO_LABEL) == 55
 
     def test_all_values_are_strings(self) -> None:
         for k, v in COLLECTION_TO_LABEL.items():

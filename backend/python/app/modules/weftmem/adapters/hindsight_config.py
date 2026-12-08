@@ -84,6 +84,10 @@ class HindsightConsolidationConfig:
     consolidation_max_memories_per_round: int = 100
     # Token budget of the recall that finds the observations a fact may touch.
     consolidation_max_tokens: int = 512
+    # Upstream DEFAULT_CONSOLIDATION_DEDUP_THRESHOLD (config.py): a candidate
+    # above this cosine-like dense score is adjudicated with a focused LLM call.
+    consolidation_dedup_threshold: float = 0.97
+    consolidation_dedup_top_k: int = 5
     # Depth of that recall (low/mid/high).
     consolidation_recall_budget: str = "low"
     # Tokens of source facts shown under each observation, and in all.

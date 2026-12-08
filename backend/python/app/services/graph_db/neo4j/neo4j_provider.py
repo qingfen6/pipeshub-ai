@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -20,7 +19,6 @@ import traceback
 import unicodedata
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import datetime, timezone
 from functools import lru_cache
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Optional, override
@@ -1121,7 +1119,16 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
 
         # dict.fromkeys preserves order while de-duplicating the two sources.
         collections = dict.fromkeys(
-            [*NODE_SCHEMA_REGISTRY, *RECORD_TYPE_COLLECTION_MAPPING.values()]
+            [
+                *NODE_SCHEMA_REGISTRY,
+                *RECORD_TYPE_COLLECTION_MAPPING.values(),
+                # WeftMem has no host JSON schema, but ensure_nodes uses MERGE
+                # and still requires the same id-uniqueness seek constraint.
+                "weftmem_turns",
+                "weftmem_facts",
+                "weftmem_entities",
+                "weftmem_ingest_jobs",
+            ]
         )
 
         for collection in collections:
@@ -2437,7 +2444,7 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
                 return True
 
             label = collection_to_label(collection)
-            
+
             for node in nodes:
                 self.validator.validate_node_update(collection, node)
             neo4j_nodes = [self._arango_to_neo4j_node(node, collection) for node in nodes]
@@ -2467,7 +2474,7 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
                     )
                     return False  # Return False if not all updates succeeded
                 return True  # All updates succeeded
-            
+
             return False
 
         except Exception as e:
@@ -4694,7 +4701,7 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
             // Walk step by step — each hop filtered BEFORE expanding next level
 
             """.strip()
-            step_count = len(path) 
+            step_count = len(path)
             step_blocks:list[str] = []
             for i in range(1,step_count):
                 prev_node = f"n{i-1}"
@@ -15830,7 +15837,7 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
         """Find a file by name and mime type within a specific parent (KB root or folder)."""
         try:
             mime_type_str = str(mime_type or "")
-            
+
             if parent_folder_id is None:
                 query = """
                 MATCH (file_record:Record)-[:BELONGS_TO]->(kb:App {id: $kb_id, type: "KB"})
@@ -15868,9 +15875,9 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
                     "mime_type": mime_type_str,
                     "exclude_record_id": exclude_record_id,
                 }
-            
+
             results = await self.client.execute_query(query, parameters=params, txn_id=transaction)
-            
+
             if results:
                 file_record_dict = dict(results[0]["file_record"])
                 record_node = self._neo4j_to_arango_node(file_record_dict, CollectionNames.RECORDS.value)
@@ -15879,7 +15886,7 @@ class Neo4jProvider(NamedEntityGraphMixin, IGraphDBProvider):
                     "name": record_node.get("recordName"),
                     "mimeType": results[0]["mime_type"],
                 }
-            
+
             return None
         except Exception as e:
             self.logger.error(f"❌ Failed to find file by name: {str(e)}")

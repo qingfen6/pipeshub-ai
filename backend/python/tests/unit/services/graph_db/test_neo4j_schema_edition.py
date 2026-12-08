@@ -47,6 +47,19 @@ def _infos(p: Neo4jProvider) -> list[str]:
     return [c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0] for c in p.logger.info.call_args_list]
 
 
+def test_weftmem_collections_have_unique_id_constraints() -> None:
+    p = Neo4jProvider(logger=MagicMock(), config_service=MagicMock())
+    constraints = p._generate_unique_id_constraints()
+
+    for label in (
+        "WeftmemTurn",
+        "WeftmemFact",
+        "WeftmemEntity",
+        "WeftmemIngestJob",
+    ):
+        assert any(f"FOR (n:{label}) REQUIRE n.id IS UNIQUE" in query for query in constraints)
+
+
 async def test_community_edition_is_never_sent_an_existence_constraint() -> None:
     p = _provider("community")
 

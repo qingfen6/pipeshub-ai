@@ -11,13 +11,27 @@ test, so the few methods this adapter calls live here instead.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from app.modules.weftmem.adapters.neo4j_store import FACTS, TURNS, Neo4jMemoryStore
-from app.modules.weftmem.models import Fact, FactKind, FactStatus, Role, Scope, Turn
+from app.modules.weftmem.adapters.neo4j_store import (
+    FACTS,
+    INGEST_JOBS,
+    TURNS,
+    Neo4jMemoryStore,
+)
+from app.modules.weftmem.models import (
+    Fact,
+    FactKind,
+    FactStatus,
+    IngestJob,
+    Role,
+    Scope,
+    Turn,
+)
 from app.modules.weftmem.ports import OwnershipError
 
 SCOPE = Scope(org_id="org-1", user_id="user-1")
@@ -42,8 +56,17 @@ class MemoryGraph:
         transaction: str | None = None,
     ) -> bool | None:
         for node in nodes:
-            self.nodes[(collection, node["id"])] = dict(node)
+            self.nodes[(collection, node["id"])] = _as_neo4j_properties(node)
         return True
+
+    async def ensure_nodes(
+        self,
+        nodes: list[dict[str, Any]],
+        collection: str,
+        transaction: str | None = None,
+    ) -> None:
+        for node in nodes:
+            self.nodes.setdefault((collection, node["id"]), dict(node))
 
     async def delete_nodes(
         self, keys: list[str], collection: str, transaction: str | None = None
@@ -104,6 +127,21 @@ class MemoryGraph:
             return True
 
 
+def _as_neo4j_properties(node: dict[str, Any]) -> dict[str, Any]:
+    # Mirrors Neo4jProvider._arango_to_neo4j_node: a property cannot be a map or
+    # a list holding a map or list, so the provider stores those as JSON text.
+    stored = dict(node)
+    for key, value in node.items():
+        if isinstance(value, dict) or (
+            isinstance(value, list)
+            and any(
+                isinstance(item, (dict, list)) for item in cast("list[object]", value)
+            )
+        ):
+            stored[key] = json.dumps(value, default=str)
+    return stored
+
+
 def store() -> tuple[Neo4jMemoryStore, MemoryGraph]:
     graph = MemoryGraph()
     return Neo4jMemoryStore(graph), graph  # type: ignore[arg-type]
@@ -156,6 +194,78 @@ async def test_put_and_get_roundtrip_keeps_request_order() -> None:
     await memory.put_turns([turn("t1", text="rewritten")])
     reread = await memory.get_turns(SCOPE, ["t1"])
     assert [item.text for item in reread] == ["rewritten"]
+
+
+def ingest_job(job_id: str, scope: Scope = SCOPE, **overrides: object) -> IngestJob:
+    base: dict[str, object] = {
+        "job_id": job_id,
+        "scope": scope,
+        "turn_ids": ("t1",),
+        "document_id": "turn:t1",
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    base.update(overrides)
+    return IngestJob(**base)  # type: ignore[arg-type]
+
+
+async def test_an_ingest_job_survives_the_providers_property_rules() -> None:
+    memory, graph = store()
+    await memory.put_ingest_job(ingest_job("j1", AGENT_A))
+
+    # Scope is flat; a nested map would come back from Neo4j as a JSON string.
+    stored = graph.nodes[(INGEST_JOBS, "j1")]
+    assert "scope" not in stored
+    assert (stored["org_id"], stored["user_id"], stored["agent_id"]) == (
+        "org-1",
+        "user-1",
+        "agent-a",
+    )
+
+    job = await memory.get_ingest_job(AGENT_A, "j1")
+    assert job is not None
+    assert job.scope == AGENT_A
+    assert job.turn_ids == ("t1",)
+    assert [
+        item.job_id for item in await memory.pending_ingest_jobs(SCOPE, limit=5)
+    ] == ["j1"]
+
+
+async def test_an_ingest_job_moves_through_failed_to_completed() -> None:
+    memory, _graph = store()
+    first = ingest_job("j1")
+    await memory.put_ingest_job(first)
+
+    failed = first.model_copy(
+        update={"status": "failed", "attempts": 1, "error": "Boom"}
+    )
+    await memory.update_ingest_job(failed)
+    stored = await memory.get_ingest_job(SCOPE, "j1")
+    assert stored is not None
+    assert (stored.status, stored.attempts, stored.error) == ("failed", 1, "Boom")
+    assert [
+        item.job_id for item in await memory.pending_ingest_jobs(SCOPE, limit=5)
+    ] == ["j1"]
+
+    done = failed.model_copy(
+        update={"status": "completed", "attempts": 2, "error": None}
+    )
+    await memory.update_ingest_job(done)
+    assert await memory.pending_ingest_jobs(SCOPE, limit=5) == []
+
+    # A completed job is final: a late write cannot reopen it.
+    await memory.update_ingest_job(failed)
+    stored = await memory.get_ingest_job(SCOPE, "j1")
+    assert stored is not None
+    assert stored.status == "completed"
+
+
+async def test_an_ingest_job_is_invisible_to_another_user() -> None:
+    memory, _graph = store()
+    await memory.put_ingest_job(ingest_job("j1"))
+
+    assert await memory.get_ingest_job(OTHER_USER, "j1") is None
+    assert await memory.pending_ingest_jobs(OTHER_USER, limit=5) == []
 
 
 async def test_reusing_an_id_across_scopes_is_refused() -> None:
@@ -329,6 +439,48 @@ async def test_the_new_fact_fields_survive_the_round_trip() -> None:
     assert stored.chunk_index == 2
     assert stored.mentioned_at == NOW
     assert stored.caused_by == ("f0",)
+
+
+async def test_cross_batch_entity_name_registry_keeps_first_canonical_spelling() -> (
+    None
+):
+    memory, graph = store()
+
+    await memory.remember_entity_names(
+        SCOPE, {"Nate Smith": "Nate Smith", "Turtles": "Turtles"}
+    )
+    resolved = await memory.resolve_entity_names(SCOPE, ["nate smith", " turtles "])
+    await memory.remember_entity_names(
+        SCOPE, {"nate smith": "nate smith", "Riverside Park": "Riverside Park"}
+    )
+
+    assert resolved == {"nate smith": "Nate Smith", "turtles": "Turtles"}
+    assert await memory.resolve_entity_names(OTHER_USER, ["Nate Smith"]) == {}
+    entities = [
+        node
+        for (collection, _), node in graph.nodes.items()
+        if collection == "weftmem_entities"
+    ]
+    assert len(entities) == 3
+    assert sum(node["canonical_name"] == "Nate Smith" for node in entities) == 1
+
+
+async def test_forget_removes_user_level_entity_registry() -> None:
+    memory, graph = store()
+    await memory.remember_entity_names(SCOPE, {"Nate": "Nate"})
+    await memory.remember_entity_names(OTHER_USER, {"Nate": "Nate"})
+
+    _ = await memory.forget(SCOPE)
+
+    assert await memory.resolve_entity_names(SCOPE, ["Nate"]) == {}
+    assert await memory.resolve_entity_names(OTHER_USER, ["Nate"]) == {"nate": "Nate"}
+    entity_nodes = [
+        node
+        for (collection, _), node in graph.nodes.items()
+        if collection == "weftmem_entities"
+    ]
+    assert len(entity_nodes) == 1
+    assert entity_nodes[0]["user_id"] == OTHER_USER.user_id
 
 
 async def test_owned_returns_what_forget_would_delete() -> None:
