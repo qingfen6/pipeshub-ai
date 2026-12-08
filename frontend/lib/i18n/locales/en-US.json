@@ -316,6 +316,7 @@
     "collections": "Collections",
     "allRecords": "All records",
     "allArtifacts": "All artifacts",
+    "memory": "Memory",
     "workspace": "Workspace",
     "shared": "Shared with me",
     "private": "My collections",
@@ -330,6 +331,60 @@
     "inbox": "Inbox",
     "notifications": "Notifications",
     "home": "Home"
+  },
+  "memory": {
+    "searchPlaceholder": "Search what was remembered",
+    "intro": "What the assistant has kept from your conversations. This page only shows it.",
+    "loading": "Loading…",
+    "loadFailed": "Couldn't load memory. Try refresh.",
+    "disabled": "Memory is not turned on for this deployment.",
+    "emptyAll": "Nothing has been remembered yet. Chat with the assistant and it will appear here.",
+    "emptyFiltered": "No memories match these filters.",
+    "speaker": "Speaker",
+    "anySpeaker": "Anyone",
+    "includeInactive": "Show replaced facts",
+    "prevPage": "Previous page",
+    "nextPage": "Next page",
+    "view": {
+      "list": "List",
+      "graph": "Graph"
+    },
+    "graph": {
+      "empty": "No facts or observations to draw yet. Chat with the assistant and they will appear here.",
+      "loadFailed": "Couldn't load the graph.",
+      "linkSource": "Observation rests on fact",
+      "linkEntity": "Same entity",
+      "linkCause": "Caused by",
+      "showingAll": "{{shown}} memories, oldest on the left. Observations on top, facts below.",
+      "showingNewest": "Showing the newest {{shown}} of {{total}}. Oldest on the left."
+    },
+    "suspicious": "Flagged",
+    "proofCount": "from {{count}} facts",
+    "range": "{{from}}–{{to}} of {{total}}",
+    "type": {
+      "observation": "Observation",
+      "fact": "Fact",
+      "turn": "Said"
+    },
+    "stats": {
+      "observation": "Observations",
+      "fact": "Facts",
+      "turn": "Said by you and the assistant",
+      "entities": "Entities"
+    },
+    "status": {
+      "superseded": "Replaced",
+      "conflicted": "Conflicting",
+      "retracted": "Retracted"
+    },
+    "detail": {
+      "title": "Memory",
+      "close": "Close",
+      "loadFailed": "Couldn't load this memory.",
+      "sources": "Read from",
+      "derived": "Led to",
+      "history": "Other versions"
+    }
   },
   "artifacts": {
     "title": "All artifacts",

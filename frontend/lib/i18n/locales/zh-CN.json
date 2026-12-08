@@ -316,6 +316,7 @@
     "collections": "集合",
     "allRecords": "所有记录",
     "allArtifacts": "所有产物",
+    "memory": "记忆",
     "workspace": "工作区",
     "shared": "与我共享",
     "private": "我的集合",
@@ -330,6 +331,60 @@
     "inbox": "收件箱",
     "notifications": "通知",
     "home": "首页"
+  },
+  "memory": {
+    "searchPlaceholder": "搜索已记住的内容",
+    "intro": "助手从你的对话里记下的内容。这个页面只用来查看。",
+    "loading": "加载中…",
+    "loadFailed": "无法加载记忆，请点刷新重试。",
+    "disabled": "当前部署没有开启记忆功能。",
+    "emptyAll": "还没有记住任何内容。和助手聊几句，这里就会出现。",
+    "emptyFiltered": "没有符合筛选条件的记忆。",
+    "speaker": "说话人",
+    "anySpeaker": "所有人",
+    "includeInactive": "显示已被替换的事实",
+    "prevPage": "上一页",
+    "nextPage": "下一页",
+    "view": {
+      "list": "列表",
+      "graph": "图"
+    },
+    "graph": {
+      "empty": "还没有可画的事实或观测。和助手聊几句，它们就会出现在这里。",
+      "loadFailed": "无法加载图。",
+      "linkSource": "观测依据的事实",
+      "linkEntity": "同一实体",
+      "linkCause": "起因",
+      "showingAll": "共 {{shown}} 条记忆，左边最早。上排是观测，下排是事实。",
+      "showingNewest": "显示最新的 {{shown}} 条，共 {{total}} 条。左边最早。"
+    },
+    "suspicious": "已标记",
+    "proofCount": "来自 {{count}} 条事实",
+    "range": "第 {{from}}–{{to}} 条，共 {{total}} 条",
+    "type": {
+      "observation": "观测",
+      "fact": "事实",
+      "turn": "原话"
+    },
+    "stats": {
+      "observation": "观测",
+      "fact": "事实",
+      "turn": "你和助手说过的话",
+      "entities": "实体"
+    },
+    "status": {
+      "superseded": "已替换",
+      "conflicted": "有冲突",
+      "retracted": "已撤回"
+    },
+    "detail": {
+      "title": "记忆",
+      "close": "关闭",
+      "loadFailed": "无法加载这条记忆。",
+      "sources": "来自",
+      "derived": "引出了",
+      "history": "其他版本"
+    }
   },
   "artifacts": {
     "title": "所有产物",

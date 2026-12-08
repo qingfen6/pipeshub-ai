@@ -32,6 +32,7 @@ const MAIN_NAV_ITEMS: NavItem[] = [
   { icon: 'folder', labelKey: 'nav.collections', route: '/knowledge-base/' },
   { icon: 'inventory_2', labelKey: 'nav.allRecords', route: '/knowledge-base/?view=all-records' },
   { icon: 'attachment', labelKey: 'nav.allArtifacts', route: '/artifacts/', beta: true },
+  { icon: 'psychology', labelKey: 'nav.memory', route: '/memory/', beta: true },
 ];
 
 /** Projects nav item — gated behind `ENABLE_PROJECTS`, rendered separately below. */
@@ -158,8 +159,8 @@ export function StaticNavSection() {
           href={item.route}
           onClick={closeOnMobile}
           isActive={
-            item.route.startsWith('/artifacts') &&
-            pathname.startsWith('/artifacts')
+            (item.route.startsWith('/artifacts') && pathname.startsWith('/artifacts')) ||
+            (item.route.startsWith('/memory') && pathname.startsWith('/memory'))
           }
         />
       ))}
